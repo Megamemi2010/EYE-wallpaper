@@ -1,4 +1,40 @@
 {
+  "mood": {
+    "type": "dropdown",
+    "value": 0,
+    "text": "Mood",
+    "help": "Automatic reacts to how you treat the eye",
+    "items": [
+      "Automatic",
+      "Normal",
+      "Happy",
+      "Sad",
+      "Angry"
+    ]
+  },
+  "colorTheme": {
+    "type": "dropdown",
+    "value": 0,
+    "text": "Colours",
+    "help": "Recolours the eye and the background",
+    "items": [
+      "Match the mood",
+      "Ocean blue",
+      "Leaf green",
+      "Violet",
+      "Orange",
+      "Pink",
+      "Gold",
+      "Aqua",
+      "Custom colour"
+    ]
+  },
+  "glowColor": {
+    "text": "Custom colour",
+    "type": "color",
+    "help": "Used when Colours is set to Custom colour",
+    "value": "#C8141A"
+  },
   "eyeSize": {
     "max": 80,
     "min": 30,
@@ -23,31 +59,26 @@
     "step": 1,
     "text": "Neuron amount",
     "type": "slider",
-    "help": "How dense the neuron network is",
-    "value": 50
+    "help": "How many branches the background has",
+    "value": 30
   },
   "grain": {
     "max": 100,
     "min": 0,
     "step": 1,
-    "text": "Film grain",
+    "text": "Film grain (angry)",
     "type": "slider",
-    "help": "Strength of the film grain",
+    "help": "Strength of the film grain in the angry mood",
     "value": 35
   },
   "glitchStrength": {
     "max": 100,
     "min": 0,
     "step": 1,
-    "text": "Glitch strength",
+    "text": "Glitch strength (angry)",
     "type": "slider",
-    "help": "Strength of the screen glitch when you click",
+    "help": "Strength of the glitch when you click an angry eye",
     "value": 60
-  },
-  "glowColor": {
-    "text": "Glow colour",
-    "type": "color",
-    "value": "#C8141A"
   },
   "blinking": {
     "text": "Blinking",
