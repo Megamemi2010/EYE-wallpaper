@@ -1,0 +1,1334 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Eye</title>
+<style>
+  html, body {
+    margin: 0; width: 100%; height: 100%;
+    overflow: hidden; background: #060506;
+  }
+  canvas {
+    position: absolute; left: 0; top: 0; display: block;
+    image-rendering: pixelated;
+  }
+  #nogl {
+    display: none; position: absolute; right: 24px; bottom: 24px;
+    color: #5c523e; font: 14px monospace;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="nogl">This wallpaper needs WebGL (hardware acceleration).</div>
+
+<!-- =====================================================================
+     SHADERS
+     The scene is drawn into a small off-screen buffer (about 480x270), then
+     a second pass applies glitch, grain, dithering and the fixed palette.
+     Pixel coordinates run top-down everywhere except in the last pass.
+     ===================================================================== -->
+<script type="x-shader/x-vertex" id="vsQuad">
+attribute vec2 aPos;
+void main() { gl_Position = vec4(aPos, 0.0, 1.0); }
+</script>
+
+<script type="x-shader/x-fragment" id="fsScene">
+precision highp float;
+uniform vec2 uRes, uCenter;
+uniform float uR, uTick, uTime;
+uniform sampler2D uWallA, uWallB;   // colour+gloss, normal+occlusion+shadow
+uniform sampler2D uBall;            // eyeball colour + bump
+uniform sampler2D uLidA, uLidB;     // eyelid colour+gloss, normal+occlusion
+uniform vec4 uGaze;                 // direction.xy, sin(angle), cos(angle)
+uniform vec2 uLids;                 // upper and lower lid edge angle
+uniform float uPupil, uLamp, uEnergy, uRing;
+uniform vec3 uGlow;
+
+const float IRIS = 0.47;            // iris radius in radians on the sphere
+const float PI = 3.14159265;
+const vec3 LAMP_DIR = vec3(-0.42, -0.68, 0.60);
+const vec3 LAMP_COL = vec3(1.10, 1.02, 0.80);
+
+float hash(vec2 p) {
+  vec3 q = fract(vec3(p.xyx) * 0.1031);
+  q += dot(q, q.yzx + 33.33);
+  return fract((q.x + q.y) * q.z);
+}
+vec2 hash2(vec2 p) { return vec2(hash(p), hash(p + 71.7)); }
+float noise(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x),
+             mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
+}
+
+// PS1-style wobble: a coarse mesh whose vertices snap to whole pixels.
+vec2 wobble(vec2 p) {
+  vec2 g = p / 26.0, i = floor(g), f = fract(g);
+  vec2 t = vec2(uTick * 3.17, uTick * 1.31);
+  vec2 v = mix(mix(hash2(i + t), hash2(i + vec2(1, 0) + t), f.x),
+               mix(hash2(i + vec2(0, 1) + t), hash2(i + vec2(1, 1) + t), f.x), f.y);
+  return floor((v - 0.5) * 1.35 + 0.5);
+}
+
+// Mechanical iris. w: position on the iris disc, radius 1 at its rim.
+vec3 iris(vec2 w, vec3 n) {
+  float rho = length(w);
+  float th = atan(w.y, w.x);
+  vec3 col;
+  float spin = uRing;
+
+  if (rho > 0.90) {                                   // outer toothed ring
+    float a = fract((th + spin * 0.5) / (2.0 * PI) * 36.0);
+    float tooth = step(0.28, a);
+    col = mix(vec3(0.05, 0.045, 0.04), vec3(0.34, 0.28, 0.20), tooth);
+    col *= 0.6 + 0.7 * smoothstep(1.0, 0.92, rho);
+  } else if (rho > 0.74) {                            // glowing segments
+    float s = (th - spin) / (2.0 * PI) * 28.0;
+    float id = mod(floor(s), 28.0), a = fract(s);
+    float on = step(0.2, a) * step(a, 0.8) * step(0.775, rho) * step(rho, 0.865);
+    float chase = pow(0.5 + 0.5 * cos((id / 28.0 - uTime * 0.13) * 2.0 * PI), 3.0);
+    float dead = step(0.16, hash(vec2(id, 4.0)));     // a few burnt-out ones
+    float lum = (0.32 + 0.45 * chase + 0.75 * uEnergy) * dead;
+    col = vec3(0.045, 0.035, 0.032) + uGlow * 0.10;
+    col = mix(col, vec3(0.05, 0.02, 0.018) + uGlow * lum, on);
+  } else {                                            // shutter blades
+    float ap = uPupil;
+    float c1 = -1.0, best = -1.0, edge = 1.0, lip = 1.0;
+    vec2 bd = vec2(1.0, 0.0);
+    for (int i = 0; i < 9; i++) {
+      float a0 = float(i) * 2.0 * PI / 9.0 + spin;
+      float a1 = a0 + 2.0 * PI / 9.0;
+      vec2 d0 = vec2(cos(a0), sin(a0)), d1 = vec2(cos(a1), sin(a1));
+      float e0 = dot(w, d0) - ap * 0.94, e1 = dot(w, d1) - ap * 0.94;
+      c1 = max(c1, e0);
+      if (e0 > 0.0 && e1 <= 0.0 && dot(w, d0) > best) {
+        best = dot(w, d0); edge = -e1; lip = e0; bd = d0;
+      }
+    }
+    if (c1 <= 0.0) {                                  // the pupil: a deep hole
+      vec2 dv = uGaze.xy * uGaze.z / uGaze.w;
+      col = vec3(0.012, 0.008, 0.010);
+      float r1 = length(w + dv * 0.08);
+      float r2 = length(w + dv * 0.17);
+      float r3 = length(w + dv * 0.27);
+      float inner = ap * 0.72;
+      col += vec3(0.075, 0.045, 0.040) * smoothstep(0.035, 0.0, abs(r1 - inner));
+      col += (vec3(0.03, 0.01, 0.01) + uGlow * 0.10) * smoothstep(0.03, 0.0, abs(r2 - ap * 0.46));
+      float pulse = 0.80 + 0.20 * sin(uTime * 1.3);
+      col += uGlow * exp(-r3 * r3 * 38.0) * (0.55 + 0.4 * uEnergy) * pulse;
+      col += uGlow * smoothstep(0.075, 0.035, r3) * (0.55 + 0.4 * uEnergy);
+      col *= smoothstep(0.0, 0.05, -c1) * 0.75 + 0.25;
+    } else {
+      float lit = 0.52 + 0.48 * dot(bd, normalize(vec2(-0.5, -0.8)));
+      float brush = noise(vec2(dot(w, vec2(-bd.y, bd.x)) * 5.0, dot(w, bd) * 46.0));
+      col = mix(vec3(0.07, 0.062, 0.055), vec3(0.40, 0.33, 0.24), lit * (0.55 + 0.45 * brush));
+      col = mix(col, vec3(0.30, 0.13, 0.055), 0.55 * smoothstep(0.52, 0.8, noise(w * 9.0 + bd * 7.0)));
+      col *= 0.30 + 0.70 * smoothstep(0.0, 0.10, edge);   // shadow under next blade
+      col += vec3(0.26, 0.22, 0.15) * smoothstep(0.035, 0.0, lip) * (0.4 + lit);
+      col += uGlow * 0.20 * smoothstep(0.22, 0.0, lip);   // light spilling out
+      col *= 0.55 + 0.45 * smoothstep(0.74, 0.66, rho);
+    }
+  }
+  return col;
+}
+
+void main() {
+  vec2 px = gl_FragCoord.xy;
+  vec2 q = px + wobble(px);
+  vec2 p = (q - uCenter) / uR;
+  float r = length(p);
+  vec3 L = normalize(LAMP_DIR);
+  vec3 col;
+
+  // The lamp hangs over the eye, so the room falls away into black.
+  vec2 fall = (px - uCenter) / uRes.y;
+  float pool = 1.0 / (1.0 + 1.9 * dot(fall * vec2(0.80, 1.0), fall * vec2(0.80, 1.0)));
+
+  if (r >= 1.0) {
+    vec2 uv = q / uRes;
+    vec4 A = texture2D(uWallA, uv), B = texture2D(uWallB, uv);
+    vec3 n = vec3(B.xy * 2.0 - 1.0, 0.0);
+    n.z = sqrt(max(0.05, 1.0 - dot(n.xy, n.xy)));
+    float dif = max(0.0, dot(n, L)) * B.a;
+    float spec = pow(max(0.0, dot(n, normalize(L + vec3(0, 0, 1)))), 22.0) * A.a * B.a;
+    col = A.rgb * (0.16 * B.b + 1.25 * dif) * LAMP_COL * uLamp * pool;
+    col += LAMP_COL * spec * 0.55 * uLamp * pool;
+    // light from the iris grazing the socket
+    vec3 gl = vec3(uGaze.xy * uGaze.z * 0.8 - p, 0.75);
+    float gd = dot(gl, gl);
+    col += (A.rgb * 1.6 + 0.02) * uGlow * max(0.0, dot(n, gl / sqrt(gd)))
+         * (0.35 + 0.8 * uEnergy) / (0.35 + gd * gd) * B.b;
+  } else {
+    float z = sqrt(1.0 - r * r);
+    vec3 n = vec3(p, z);
+    float phi = atan(p.y, z);                         // height angle on sphere
+    float taper = pow(max(0.0, 1.0 - p.x * p.x / 0.93), 0.55);
+    float ragged = (noise(vec2(p.x * 9.0, 3.0)) - 0.5) * 0.05;
+    float mid = 0.14 + ragged;
+    float up = mix(mid, uLids.x + ragged, taper);
+    float lo = mix(mid, uLids.y - ragged * 0.6, taper);
+    lo = max(lo, up);
+
+    if (phi < up || phi > lo || taper <= 0.0) {       // ---- eyelids
+      bool upper = phi < 0.5 * (up + lo);
+      float v = upper ? up - phi : phi - lo;
+      vec2 uv = vec2(asin(clamp(p.x, -1.0, 1.0)) / PI + 0.5,
+                     (clamp(v / 1.75, 0.004, 0.99) + (upper ? 0.0 : 1.0)) * 0.5);
+      vec4 A = texture2D(uLidA, uv), B = texture2D(uLidB, uv);
+      vec2 b = (B.xy * 2.0 - 1.0) * vec2(1.0, upper ? -1.0 : 1.0);
+      vec3 m = normalize(vec3(p * 0.88 + b * 1.05, z * 0.9 + 0.25));
+      float dif = max(0.0, dot(m, L));
+      float spec = pow(max(0.0, dot(m, normalize(L + vec3(0, 0, 1)))), 18.0) * A.a;
+      float rim = smoothstep(1.0, 0.90, r) * 0.65 + 0.35;
+      col = A.rgb * (0.17 + 1.12 * dif) * B.b * LAMP_COL;
+      col += LAMP_COL * spec * 0.55;
+      col *= rim * uLamp;
+      float open = clamp((lo - up) * 2.0, 0.0, 1.0);
+      col += A.rgb * uGlow * exp(-v * 7.0) * (0.12 + 0.8 * uEnergy) * open;
+      if (v < 0.018) col *= 0.35;                     // crease at the edge
+    } else {                                          // ---- eyeball
+      vec2 d = uGaze.xy;
+      float nd = dot(n.xy, d);
+      float nd2 = nd * uGaze.w - n.z * uGaze.z;
+      float qz = nd * uGaze.z + n.z * uGaze.w;
+      vec2 e = n.xy + d * (nd2 - nd);
+      float el = max(length(e), 1e-4);
+      float ang = acos(clamp(qz, -1.0, 1.0));
+      e *= ang / el;                                  // unrolled eye surface
+      float rho = ang / IRIS;
+      vec4 S = texture2D(uBall, e / 4.8 + 0.5);
+      float wet = noise(e * 13.0) - 0.5;
+      vec3 m = normalize(n + vec3((S.a - 0.5) * 0.35 + wet * 0.06, (S.a - 0.5) * 0.3 - wet * 0.05, 0.0));
+      float dif = 0.22 + 0.92 * max(0.0, dot(m, L));
+
+      if (rho < 1.0) {
+        col = iris(e / IRIS, n);
+        float lum = 0.35 + 0.75 * max(0.0, dot(n, L));
+        // glowing parts ignore the lamp
+        vec3 lampLit = col * lum * LAMP_COL * uLamp;
+        float self = clamp((col.r - max(col.g, col.b) * 1.6) * 3.0, 0.0, 1.0);
+        self = max(self, clamp((max(col.r, max(col.g, col.b)) - 0.5) * 3.0, 0.0, 1.0) * step(0.74, rho) * step(rho, 0.90));
+        self = max(self, step(0.775, rho) * step(rho, 0.865) * 0.9);
+        col = mix(lampLit, col, self);
+      } else {
+        col = S.rgb;
+        col = mix(vec3(0.30, 0.055, 0.04), col, smoothstep(1.06, 1.42, rho + (S.a - 0.5) * 0.35));
+        col = mix(vec3(0.05, 0.04, 0.035), col, smoothstep(1.04, 1.10, rho));
+        col *= dif * LAMP_COL * uLamp;
+        col += uGlow * 0.24 * exp(-(rho - 1.0) * 4.5) * (0.5 + uEnergy);
+      }
+
+      // wet surface: tight sparkle plus the reflection of a caged tube lamp
+      float sp = pow(max(0.0, dot(m, normalize(L + vec3(0, 0, 1)))), 170.0);
+      col += LAMP_COL * sp * 0.55 * uLamp * step(1.0, rho);
+      vec2 h = p - vec2(-0.30, -0.33);
+      h = vec2(h.x * 0.94 + h.y * -0.34, h.x * 0.34 + h.y * 0.94);
+      h += wet * 0.03;
+      float bar = step(abs(h.x), 0.155) * step(0.012, abs(abs(h.x) - 0.055))
+                * (step(abs(h.y), 0.026) + step(abs(h.y - 0.075), 0.012));
+      col = mix(col, vec3(0.80, 0.75, 0.58) * uLamp, bar * 0.85);
+
+      // lids cast a shadow and leave a wet line
+      col *= 0.16 + 0.84 * smoothstep(0.0, 0.30, phi - up);
+      col *= 0.45 + 0.55 * smoothstep(0.0, 0.12, lo - phi);
+      float tear = smoothstep(0.050, 0.030, lo - phi) * step(0.014, lo - phi);
+      col += vec3(0.42, 0.36, 0.26) * tear * smoothstep(0.35, 0.7, noise(vec2(p.x * 11.0, 1.0))) * uLamp;
+      col *= 0.40 + 0.60 * smoothstep(1.0, 0.80, r);
+    }
+  }
+  gl_FragColor = vec4(col, 1.0);
+}
+</script>
+
+<script type="x-shader/x-vertex" id="vsGlow">
+attribute vec2 aPos;
+attribute vec4 aCol;    // rgb + point size (0 for lines)
+uniform vec2 uRes;
+varying vec3 vCol;
+varying float vPt;
+void main() {
+  vCol = aCol.rgb; vPt = aCol.a;
+  gl_Position = vec4(aPos / uRes * 2.0 - 1.0, 0.0, 1.0);
+  gl_PointSize = max(aCol.a, 1.0);
+}
+</script>
+<script type="x-shader/x-fragment" id="fsGlow">
+precision mediump float;
+varying vec3 vCol;
+varying float vPt;
+uniform float uPoints;
+void main() {
+  float k = 1.0;
+  if (uPoints > 0.5) {
+    float d = length(gl_PointCoord - 0.5) * 2.0;
+    k = max(0.0, 1.0 - d); k *= k;
+  }
+  gl_FragColor = vec4(vCol * k, 1.0);
+}
+</script>
+
+<script type="x-shader/x-fragment" id="fsPost">
+precision highp float;
+uniform sampler2D uScene;
+uniform vec2 uRes;
+uniform float uTick, uGrain, uGlitch;
+uniform vec3 uPal[26];
+
+float hash(vec2 p) {
+  vec3 q = fract(vec3(p.xyx) * 0.1031);
+  q += dot(q, q.yzx + 33.33);
+  return fract((q.x + q.y) * q.z);
+}
+float bayer2(vec2 a) { a = floor(a); return fract(a.x / 2.0 + a.y * a.y * 0.75); }
+float bayer4(vec2 a) { return bayer2(0.5 * a) * 0.25 + bayer2(a); }
+
+void main() {
+  vec2 px = vec2(gl_FragCoord.x, uRes.y - gl_FragCoord.y);
+  vec2 s = px;
+  float split = 0.0;
+  if (uGlitch > 0.001) {                  // torn bands, no brightness change
+    float band = floor(px.y / 9.0);
+    float b = hash(vec2(band, uTick));
+    if (b < uGlitch * 0.75) s.x += floor((hash(vec2(band, uTick + 9.0)) - 0.5) * 70.0 * uGlitch);
+    vec2 blk = floor(px / vec2(34.0, 14.0));
+    if (hash(blk + uTick * 1.7) < uGlitch * 0.16)
+      s += floor((vec2(hash(blk + 3.0), hash(blk + 8.0)) - 0.5) * vec2(60.0, 26.0) * uGlitch);
+    split = floor(uGlitch * 4.0 + 0.5);
+    s = clamp(s, vec2(0.5), uRes - 0.5);
+  }
+  vec3 col = texture2D(uScene, s / uRes).rgb;
+  if (split > 0.0) {
+    col.r = texture2D(uScene, (s + vec2(split, 0.0)) / uRes).r;
+    col.b = texture2D(uScene, (s - vec2(split, 0.0)) / uRes).b;
+  }
+
+  vec2 v = px / uRes - 0.5;
+  float vig = 1.0 - smoothstep(0.24, 0.86, length(v * vec2(1.0, 0.95)));
+  col *= 0.10 + 0.90 * vig;
+
+  col += (hash(px + uTick * vec2(17.3, 5.9)) - 0.5) * uGrain * (0.35 + 0.65 * min(1.0, 4.0 * col.g + col.r));
+  col += (bayer4(px) - 0.47) * 0.075;
+
+  vec3 best = uPal[0];
+  float bd = 1e9;
+  for (int i = 0; i < 26; i++) {
+    vec3 d = col - uPal[i];
+    float k = dot(d * d, vec3(0.32, 0.46, 0.22));
+    if (k < bd) { bd = k; best = uPal[i]; }
+  }
+  best *= mod(floor(px.y), 2.0) < 0.5 ? 0.90 : 1.0;   // faint scanlines
+  gl_FragColor = vec4(best, 1.0);
+}
+</script>
+
+<script>
+(function () {
+'use strict';
+
+/* ======================================================================
+   SETTINGS (changed by Lively through livelyPropertyListener)
+   ====================================================================== */
+var settings = {
+  eyeSize: 60,         // eye diameter, % of screen height
+  followSpeed: 50,
+  neuronAmount: 50,
+  grain: 35,
+  glitchStrength: 60,
+  glowColor: '#C8141A',
+  blinking: true
+};
+
+var FRAME_MS = 1000 / 30;
+var IDLE_AFTER = 20;                    // seconds without mouse movement
+var RARE_MIN = 150, RARE_MAX = 330;     // seconds between "stare" events
+var MAX_GAZE = 0.66;                    // radians; iris (0.47) stays on the ball
+var HARD_GAZE = 0.74;
+
+/* ======================================================================
+   SMALL HELPERS
+   ====================================================================== */
+function clamp(x, a, b) { return x < a ? a : x > b ? b : x; }
+function lerp(a, b, t) { return a + (b - a) * t; }
+function smooth(a, b, x) { var t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); }
+function rand(a, b) { return a + Math.random() * (b - a); }
+function ease(rate, dt) { return 1 - Math.exp(-rate * dt); }
+
+// seeded random, so the room looks the same on every start
+function makeRng(seed) {
+  return function () {
+    seed = (seed + 0x6D2B79F5) | 0;
+    var t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+var lattice = new Float32Array(65536);
+(function () { var r = makeRng(1337); for (var i = 0; i < 65536; i++) lattice[i] = r(); })();
+function noise(x, y) {
+  var xi = Math.floor(x), yi = Math.floor(y), fx = x - xi, fy = y - yi;
+  fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy);
+  var x0 = xi & 255, x1 = (xi + 1) & 255, y0 = (yi & 255) << 8, y1 = ((yi + 1) & 255) << 8;
+  var a = lattice[y0 + x0], b = lattice[y0 + x1], c = lattice[y1 + x0], d = lattice[y1 + x1];
+  return a + (b - a) * fx + (c - a + (a - b - c + d) * fx) * fy;
+}
+function fbm(x, y, oct) {
+  var s = 0, a = 0.5, n = 0;
+  for (var i = 0; i < oct; i++) {
+    s += a * noise(x, y); n += a; a *= 0.5;
+    x = x * 2.03 + 17.1; y = y * 2.03 + 9.7;
+  }
+  return s / n;
+}
+function hexToRgb(hex) {
+  var m = /^#?([0-9a-f]{2})?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(String(hex).trim());
+  return m ? [parseInt(m[2], 16) / 255, parseInt(m[3], 16) / 255, parseInt(m[4], 16) / 255] : null;
+}
+
+/* ======================================================================
+   SURFACE: a height + colour canvas painted on the CPU once per layout
+   ====================================================================== */
+function Surface(w, h) {
+  this.w = w; this.h = h;
+  this.z = new Float32Array(w * h);
+  this.rgb = new Float32Array(w * h * 3);
+  this.gloss = new Float32Array(w * h);
+}
+Surface.prototype.paint = function (i, r, g, b, k) {
+  var c = this.rgb; i *= 3;
+  c[i] += (r - c[i]) * k; c[i + 1] += (g - c[i + 1]) * k; c[i + 2] += (b - c[i + 2]) * k;
+};
+Surface.prototype.shade = function (i, k) {
+  var c = this.rgb; i *= 3; c[i] *= k; c[i + 1] *= k; c[i + 2] *= k;
+};
+// Calls fn(index, distance, t along segment, side) for pixels near a tapered segment.
+Surface.prototype.segment = function (ax, ay, bx, by, reach, fn) {
+  var x0 = Math.max(0, Math.floor(Math.min(ax, bx) - reach)), x1 = Math.min(this.w - 1, Math.ceil(Math.max(ax, bx) + reach));
+  var y0 = Math.max(0, Math.floor(Math.min(ay, by) - reach)), y1 = Math.min(this.h - 1, Math.ceil(Math.max(ay, by) + reach));
+  var dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy || 1e-6;
+  for (var y = y0; y <= y1; y++) for (var x = x0; x <= x1; x++) {
+    var px = x + 0.5 - ax, py = y + 0.5 - ay;
+    var t = clamp((px * dx + py * dy) / len2, 0, 1);
+    var ex = px - dx * t, ey = py - dy * t, d = Math.sqrt(ex * ex + ey * ey);
+    if (d <= reach) fn(y * this.w + x, d, t);
+  }
+};
+// Converts to two RGBA textures. Shadows are cast from the lamp, top left.
+Surface.prototype.toTextures = function (bump, shadows, flatten) {
+  var w = this.w, h = this.h, z = this.z, n = w * h;
+  var A = new Uint8Array(n * 4), B = new Uint8Array(n * 4);
+  // blurred height for ambient occlusion (separable box blur)
+  var R = 4, tmp = new Float32Array(n), blur = new Float32Array(n), x, y, k, s;
+  for (y = 0; y < h; y++) for (x = 0; x < w; x++) {
+    for (s = 0, k = -R; k <= R; k++) s += z[y * w + clamp(x + k, 0, w - 1)];
+    tmp[y * w + x] = s / (2 * R + 1);
+  }
+  for (y = 0; y < h; y++) for (x = 0; x < w; x++) {
+    for (s = 0, k = -R; k <= R; k++) s += tmp[clamp(y + k, 0, h - 1) * w + x];
+    blur[y * w + x] = s / (2 * R + 1);
+  }
+  for (y = 0; y < h; y++) for (x = 0; x < w; x++) {
+    var i = y * w + x, o = i * 4, f = flatten ? flatten(x) : 1;
+    var nx = (z[y * w + Math.max(0, x - 1)] - z[y * w + Math.min(w - 1, x + 1)]) * 0.5 * bump * f;
+    var ny = (z[Math.max(0, y - 1) * w + x] - z[Math.min(h - 1, y + 1) * w + x]) * 0.5 * bump * f;
+    var l = 1 / Math.sqrt(nx * nx + ny * ny + 1);
+    var ao = clamp(1 - (blur[i] - z[i]) * 0.17, 0.15, 1), sh = 1;
+    if (shadows) for (k = 1; k <= 12; k++) {
+      var sx = Math.round(x - k * 0.55), sy = Math.round(y - k * 0.85);
+      if (sx < 0 || sy < 0) break;
+      var over = z[sy * w + sx] - z[i] - k * 0.8;
+      if (over > 0) sh = Math.min(sh, 1 - clamp(over * 0.55, 0, 0.82));
+    }
+    for (k = 0; k < 3; k++) A[o + k] = clamp(this.rgb[i * 3 + k], 0, 1) * 255;
+    A[o + 3] = clamp(this.gloss[i], 0, 1) * 255;
+    B[o] = (nx * l * 0.5 + 0.5) * 255; B[o + 1] = (ny * l * 0.5 + 0.5) * 255;
+    B[o + 2] = ao * 255; B[o + 3] = sh * 255;
+  }
+  return { a: A, b: B };
+};
+
+/* ======================================================================
+   EYEBALL TEXTURE: yellowed, stained and full of veins
+   ====================================================================== */
+var BALL = 512;
+function paintBall() {
+  var s = new Surface(BALL, BALL), rng = makeRng(77), x, y, i;
+  var unit = BALL / 4.8;                                  // texels per radian
+  for (y = 0; y < BALL; y++) for (x = 0; x < BALL; x++) {
+    i = y * BALL + x;
+    var u = (x - BALL / 2) / unit, v = (y - BALL / 2) / unit, a = Math.sqrt(u * u + v * v);
+    if (a > 2.4) continue;
+    var st = fbm(u * 2.6 + 5, v * 2.6 + 9, 4), fine = fbm(u * 11 + 40, v * 11, 3);
+    s.rgb[i * 3] = 0.80; s.rgb[i * 3 + 1] = 0.72; s.rgb[i * 3 + 2] = 0.50;
+    s.paint(i, 0.62, 0.53, 0.29, smooth(0.42, 0.72, st));          // jaundice
+    s.paint(i, 0.40, 0.38, 0.17, 0.6 * smooth(0.55, 0.78, fbm(u * 3 + 60, v * 3 + 2, 3)));
+    s.paint(i, 0.47, 0.20, 0.12, 0.70 * smooth(0.95, 1.75, a + (st - 0.5) * 0.7));
+    s.shade(i, 0.84 + 0.28 * fine);
+    s.z[i] = 0.35 + 0.3 * fine;
+  }
+  function vein(px, py, dir, r, steps, depth) {
+    for (var k = 0; k < steps; k++) {
+      var a = Math.sqrt(px * px + py * py);
+      if (a < 0.60 || a > 2.3) return;
+      var inward = Math.atan2(-py, -px);
+      var turn = Math.atan2(Math.sin(inward - dir), Math.cos(inward - dir));
+      dir += turn * 0.10 + (rng() - 0.5) * 1.0;
+      var nx = px + Math.cos(dir) * 0.04, ny = py + Math.sin(dir) * 0.04;
+      var rad = r * lerp(1, 0.35, k / steps);
+      s.segment(px * unit + 256, py * unit + 256, nx * unit + 256, ny * unit + 256, rad + 1.6, function (i, d) {
+        var core = clamp(rad + 0.5 - d, 0, 1);
+        s.paint(i, 0.44, 0.05, 0.04, core * 0.88);
+        s.paint(i, 0.52, 0.20, 0.13, (1 - core) * 0.22);
+        s.z[i] = Math.max(s.z[i], 0.45 + 0.4 * core);
+      });
+      if (depth < 3 && rng() < 0.17) vein(nx, ny, dir + (rng() < 0.5 ? -1 : 1) * rand2(0.5, 1.1), rad * 0.72, Math.round((steps - k) * 0.8), depth + 1);
+      px = nx; py = ny;
+    }
+  }
+  function rand2(a, b) { return a + rng() * (b - a); }
+  for (var n = 0; n < 46; n++) {
+    var th = (n + rng() * 0.8) / 46 * Math.PI * 2, st0 = rand2(1.05, 1.9);
+    vein(Math.cos(th) * st0, Math.sin(th) * st0, th + Math.PI, rand2(0.7, 2.1), Math.round(rand2(14, 32)), 0);
+  }
+  var out = new Uint8Array(BALL * BALL * 4);
+  for (i = 0; i < BALL * BALL; i++) {
+    for (var c = 0; c < 3; c++) out[i * 4 + c] = clamp(s.rgb[i * 3 + c], 0, 1) * 255;
+    out[i * 4 + 3] = clamp(s.z[i], 0, 1) * 255;
+  }
+  return out;
+}
+
+/* ======================================================================
+   EYELIDS: flesh fused with riveted plates.
+   Top half of the texture is the upper lid, bottom half the lower one.
+   x runs across the eye; y runs from the lid edge back into the socket.
+   ====================================================================== */
+var LID = 256;
+function paintLids() {
+  var s = new Surface(LID, LID), half = LID / 2;
+  for (var part = 0; part < 2; part++) for (var yy = 0; yy < half; yy++) for (var x = 0; x < LID; x++) {
+    var i = (yy + part * half) * LID + x;
+    var v = yy / half * 1.75, u = (x / LID - 0.5) * Math.PI;       // radians
+    var warp = fbm(u * 3 + 20 + part * 50, v * 3, 3);
+    var fine = fbm(u * 14 + part * 9, v * 14 + 30, 3);
+    // flesh with folds that follow the lid edge
+    var fold = Math.sin(v * 19 + warp * 6 + u * u * 1.5);
+    var z = 3.2 * Math.pow(0.5 + 0.5 * fold, 0.7) * smooth(1.5, 0.15, v) + fine * 2.4;
+    var crease = smooth(0.35, 0.0, 0.5 + 0.5 * fold);
+    s.rgb[i * 3] = 0.52; s.rgb[i * 3 + 1] = 0.33; s.rgb[i * 3 + 2] = 0.22;
+    s.paint(i, 0.42, 0.13, 0.10, smooth(0.42, 0.66, warp));
+    s.paint(i, 0.32, 0.31, 0.15, 0.65 * smooth(0.52, 0.72, fbm(u * 4 + 90, v * 5 + part * 7, 3)));
+    s.paint(i, 0.20, 0.05, 0.045, crease * 0.7);
+    s.shade(i, 0.72 + 0.5 * fine);
+    s.gloss[i] = 0.16 + 0.2 * smooth(0.5, 0.8, fine);
+
+    // plates: a row of overlapping pieces with a ragged, grown-over outline
+    var cw = part ? 0.50 : 0.44, cu = u / cw + (part ? 0.5 : 0) + 40, id = Math.floor(cu), fu = (cu - id - 0.5) * cw;
+    var r0 = lattice[(id * 37 + part * 11) & 65535], r1 = lattice[(id * 91 + 5 + part * 3) & 65535];
+    var lo = (part ? 0.17 : 0.18) + r0 * 0.09, hi = lo + 0.50 + r1 * 0.30;
+    var eat = (warp - 0.5) * 0.20;
+    var dEdge = Math.min(cw * 0.5 - 0.018 - Math.abs(fu), v - lo, hi - v);
+    var grown = Math.min(v - lo, hi - v) + eat + (fine - 0.5) * 0.07;
+    var d = Math.min(dEdge, grown);
+    if (d > 0) {
+      var rust = fbm(u * 7 + r0 * 30, v * 7, 4);
+      s.z[i] = 7 + 3 * smooth(0, 0.035, d) + fine * 0.5;
+      s.rgb[i * 3] = 0.27; s.rgb[i * 3 + 1] = 0.245; s.rgb[i * 3 + 2] = 0.20;
+      s.paint(i, 0.44, 0.20, 0.08, smooth(0.42, 0.62, rust));
+      s.paint(i, 0.19, 0.08, 0.04, smooth(0.60, 0.76, rust));
+      s.paint(i, 0.70, 0.62, 0.45, 0.8 * smooth(0.045, 0.02, d) * smooth(0.02, 0.03, d) * smooth(0.35, 0.6, fine));
+      s.gloss[i] = 0.55 * smooth(0.6, 0.4, rust);
+      // rivets near the corners
+      var ru = Math.abs(fu) - (cw * 0.5 - 0.075), mid = (lo + hi) / 2, rv = Math.abs(v - mid) - ((hi - lo) / 2 - 0.09);
+      var rd = Math.sqrt(ru * ru + rv * rv);
+      if (rd < 0.036) {
+        s.z[i] += 4 * Math.sqrt(1 - rd * rd / 0.0013);
+        s.paint(i, 0.50, 0.43, 0.31, 0.6); s.gloss[i] = 0.7;
+      } else if (rd < 0.055) s.shade(i, 0.45);
+    } else {
+      s.z[i] = z + 4.5 * smooth(-0.10, -0.02, d);                  // swollen seam
+      s.paint(i, 0.40, 0.06, 0.05, 0.75 * smooth(-0.09, -0.01, d));
+    }
+    // wet rim of the lid
+    if (v < 0.11) {
+      var rim = smooth(0.11, 0.07, v);
+      s.z[i] = lerp(s.z[i], 6 * Math.sin(clamp(v / 0.11, 0, 1) * Math.PI) + 2, rim);
+      s.paint(i, 0.42, 0.13, 0.10, 0.85 * rim);
+      s.gloss[i] = lerp(s.gloss[i], 0.45, rim);
+    }
+  }
+  return s.toTextures(0.42, false, null);
+}
+
+/* ======================================================================
+   LAYOUT: room, socket, cables, and the neuron tree
+   ====================================================================== */
+var view = { w: 480, h: 270, scale: 4, dpr: 1, cx: 240, cy: 135, R: 81 };
+var net = null;
+
+function iconFade(x) {        // 0 behind the desktop icons, 1 elsewhere
+  var clear = view.cx - view.R * 1.45;
+  var b = Math.min(view.w * 0.27, clear + 6);
+  return smooth(b * 0.52, b, x);
+}
+
+/* Space colonisation: branches grow from the socket towards scattered
+   targets. Every node knows its parent, so a pulse only has to follow
+   parents to end up at the eye. */
+function growNeurons() {
+  var W = view.w, H = view.h, cx = view.cx, cy = view.cy, R = view.R, rng = makeRng(4242);
+  var X = [], Y = [], P = [], kids = [], trace = [];
+  function add(x, y, p, tr) {
+    X.push(x); Y.push(y); P.push(p); kids.push(0); trace.push(tr ? 1 : 0);
+    if (p >= 0) kids[p]++;
+    return X.length - 1;
+  }
+  var amount = settings.neuronAmount / 50, k, i, a;
+  var roots = Math.round(5 + 11 * Math.min(1.4, amount));
+  if (amount > 0) for (k = 0; k < roots; k++) {
+    a = (k + rng() * 0.5) / roots * Math.PI * 2;
+    add(cx + Math.cos(a) * R * 1.06, cy + Math.sin(a) * R * 1.06, -1);
+  }
+  // targets, jittered grid so nothing clumps
+  var T = [], cell = Math.sqrt(400 / Math.max(amount, 0.05));
+  if (amount > 0) for (var gy = 0; gy < H + cell; gy += cell) for (var gx = 0; gx < W + cell; gx += cell) {
+    var tx = gx + (rng() - 0.5) * cell * 1.1, ty = gy + (rng() - 0.5) * cell * 1.1;
+    var keep = rng();
+    if (Math.hypot(tx - cx, ty - cy) < R * 1.52) continue;
+    if (keep > 0.10 + 0.90 * iconFade(tx)) continue;
+    T.push({ x: tx, y: ty, n: -1, d: 1e9 });
+  }
+  var STEP = 5, KILL = 8, from = 0;
+  for (var it = 0; it < 400 && T.length && X.length < 6000; it++) {
+    var to = X.length, pull = {};
+    for (k = T.length - 1; k >= 0; k--) {
+      var t = T[k];
+      for (i = from; i < to; i++) {
+        var dx = t.x - X[i], dy = t.y - Y[i], d = dx * dx + dy * dy;
+        if (d < t.d) { t.d = d; t.n = i; }
+      }
+      if (t.d < KILL * KILL) { T.splice(k, 1); continue; }
+      var l = Math.sqrt(t.d), q = pull[t.n] || (pull[t.n] = [0, 0]);
+      q[0] += (t.x - X[t.n]) / l; q[1] += (t.y - Y[t.n]) / l;
+    }
+    from = to;
+    for (var key in pull) {
+      i = +key;
+      if (kids[i] > 2) continue;
+      a = Math.atan2(pull[key][1], pull[key][0]) + (rng() - 0.5) * 0.95;
+      add(X[i] + Math.cos(a) * STEP, Y[i] + Math.sin(a) * STEP, i);
+    }
+    if (X.length === to) break;
+  }
+  // some branch tips carry on as circuit traces: straight runs, 45 degree turns
+  var organic = X.length, pads = [];
+  for (i = 0; i < organic; i++) {
+    if (kids[i] || P[i] < 0 || rng() > 0.55 || iconFade(X[i]) < 0.7) continue;
+    var dir = Math.round(Math.atan2(Y[i] - cy, X[i] - cx) / (Math.PI / 4)), cur = i;
+    var runs = 2 + Math.floor(rng() * 3);
+    for (k = 0; k < runs; k++) {
+      var len = 2 + Math.floor(rng() * 5), ca = Math.round(Math.cos(dir * Math.PI / 4)), sa = Math.round(Math.sin(dir * Math.PI / 4));
+      for (var m = 0; m < len; m++) {
+        var nx = Math.round(X[cur]) + ca * 4, ny = Math.round(Y[cur]) + sa * 4;
+        if (nx < 2 || ny < 2 || nx > W - 2 || ny > H - 2 || Math.hypot(nx - cx, ny - cy) < R * 1.5) { k = runs; break; }
+        cur = add(nx, ny, cur, true);
+      }
+      dir += rng() < 0.5 ? 1 : -1;
+    }
+    if (cur !== i) pads.push(cur);
+  }
+
+  var N = X.length, rad = new Float32Array(N), load = new Float32Array(N);
+  for (i = N - 1; i >= 0; i--) {                 // children always come later
+    if (!kids[i]) load[i] = 1;
+    rad[i] = trace[i] ? 0.5 : clamp(0.42 * Math.sqrt(load[i]) + 0.28, 0.55, 3.4);
+    if (P[i] >= 0) load[P[i]] += load[i];
+  }
+  // cell bodies sit on forks, spaced apart
+  var somas = [];
+  function trySoma(i, gap) {
+    if (Math.hypot(X[i] - cx, Y[i] - cy) < R * 1.60) return;
+    for (var j = 0; j < somas.length; j++) if (Math.hypot(somas[j].x - X[i], somas[j].y - Y[i]) < gap) return;
+    somas.push({ x: X[i], y: Y[i], node: i, r: 2.3 + rng() * 2.0, glow: 0, rest: 0, fade: 0.2 + 0.8 * iconFade(X[i]), pad: false });
+  }
+  for (i = 0; i < organic; i++) if (kids[i] > 1 && P[i] >= 0) trySoma(i, 24);
+  for (k = 0; k < pads.length; k++) {
+    i = pads[k];
+    somas.push({ x: X[i], y: Y[i], node: i, r: 1.6, glow: 0, rest: 0, fade: iconFade(X[i]), pad: true });
+  }
+  var dist = new Float32Array(N), fade = new Float32Array(N);
+  for (i = 0; i < N; i++) { dist[i] = Math.hypot(X[i] - cx, Y[i] - cy); fade[i] = 0.2 + 0.8 * iconFade(X[i]); }
+  var somaAt = new Int16Array(N).fill(-1);
+  for (k = 0; k < somas.length; k++) somaAt[somas[k].node] = k;
+  return {
+    n: N, x: Float32Array.from(X), y: Float32Array.from(Y), parent: Int32Array.from(P),
+    trace: trace, rad: rad, dist: dist, fade: fade, heat: new Float32Array(N),
+    somas: somas, somaAt: somaAt, pulses: []
+  };
+}
+
+function paintRoom() {
+  var W = view.w, H = view.h, cx = view.cx, cy = view.cy, R = view.R, u = R / 81;
+  var s = new Surface(W, H), rng = makeRng(99), x, y, i, k;
+  var PW = 96, PH = 72;
+
+  // ---- wall of dirty panels
+  for (y = 0; y < H; y++) for (x = 0; x < W; x++) {
+    i = y * W + x;
+    var wx = x - cx + 960, wy = y - cy + 720 + 36, row = Math.floor(wy / PH);
+    var ox = wx + (row & 1) * 48, col = Math.floor(ox / PW);
+    var fx = ox - col * PW, fy = wy - row * PH, e = Math.min(fx, PW - fx, fy, PH - fy);
+    var tone = lattice[(row * 57 + col * 131) & 65535];
+    var n1 = fbm(x * 0.035 + 3, y * 0.035 + 8, 5), n2 = fbm(x * 0.16, y * 0.16 + 50, 3);
+    var drip = fbm(x * 0.13 + 7, y * 0.014 + 2, 3);
+    s.z[i] = 2.2 * smooth(0, 2.5, e) + n2 * 1.1 + tone * 1.0;
+    s.rgb[i * 3] = 0.23; s.rgb[i * 3 + 1] = 0.215; s.rgb[i * 3 + 2] = 0.18;
+    s.shade(i, 0.75 + tone * 0.45);
+    s.paint(i, 0.38, 0.17, 0.075, 0.9 * smooth(0.47, 0.64, n1));
+    s.paint(i, 0.17, 0.22, 0.10, 0.75 * smooth(0.50, 0.68, drip));
+    s.paint(i, 0.06, 0.05, 0.045, 0.7 * smooth(0.55, 0.72, fbm(x * 0.02 + 30, y * 0.05, 4)));
+    s.shade(i, (0.7 + 0.6 * n2) * (e < 1.5 ? 0.35 : 1));
+    var rx = Math.min(fx, PW - fx) - 7, ry = Math.min(fy, PH - fy) - 7, rd = Math.sqrt(rx * rx + ry * ry);
+    if (rd < 2.3) { s.z[i] += 2.4 * Math.sqrt(1 - rd * rd / 5.3); s.paint(i, 0.34, 0.27, 0.18, 0.5); }
+    s.gloss[i] = 0.10 * smooth(0.6, 0.4, n1);
+  }
+
+  // ---- cables plugged into the socket
+  function cable(ang, endX, endY, bend, rad, ribbed) {
+    var x0 = cx + Math.cos(ang) * R * 1.30, y0 = cy + Math.sin(ang) * R * 1.30;
+    var mx = x0 + Math.cos(ang) * bend, my = y0 + Math.sin(ang) * bend + 14 * u;
+    var px = x0, py = y0, run = 0, steps = 46;
+    for (var q = 1; q <= steps; q++) {
+      var t = q / steps, a = (1 - t) * (1 - t), b = 2 * t * (1 - t), c = t * t;
+      var nx = a * x0 + b * mx + c * endX, ny = a * y0 + b * my + c * endY, len = Math.hypot(nx - px, ny - py);
+      var collar = run < 13 * u, rr = collar ? rad * 1.45 : rad;
+      s.segment(px, py, nx, ny, rr + 2, function (i, d, st) {
+        if (d > rr) { if (s.z[i] < 5) s.shade(i, 0.86); return; }
+        var rib = (run + st * len) % 4.4 < 1.5 ? 1 : 0;
+        var z = 3 + rr * 1.15 * Math.sqrt(1 - d * d / (rr * rr)) - (ribbed && !collar ? rib * 0.9 : 0);
+        if (z <= s.z[i] - 0.4) return;
+        s.z[i] = z;
+        var g = fbm(i % W * 0.12, Math.floor(i / W) * 0.12, 3);
+        if (collar) { s.paint(i, 0.36, 0.26, 0.16, 1); s.paint(i, 0.42, 0.18, 0.07, smooth(0.42, 0.6, g)); s.gloss[i] = 0.5; }
+        else {
+          s.paint(i, 0.23, 0.205, 0.17, 1);
+          s.paint(i, 0.33, 0.30, 0.17, 0.6 * smooth(0.5, 0.7, g));
+          if (ribbed && rib) s.shade(i, 0.45);
+          s.gloss[i] = 0.42;
+        }
+      });
+      run += len; px = nx; py = ny;
+    }
+  }
+  var right = W + 12, D = Math.PI / 180;
+  cable(-118 * D, cx - R * 1.25, -10, 26 * u, 4.6 * u, true);
+  cable(-97 * D, cx - R * 0.30, -10, 10 * u, 3.2 * u, false);
+  cable(-62 * D, cx + R * 1.75, -10, 30 * u, 5.4 * u, true);
+  cable(-24 * D, right, cy - R * 0.95, 70 * u, 3.8 * u, false);
+  cable(14 * D, right, cy + R * 0.75, 70 * u, 5.8 * u, true);
+  cable(24 * D, right, cy + R * 1.10, 60 * u, 3.0 * u, false);
+  cable(66 * D, cx + R * 1.15, H + 12, 30 * u, 4.8 * u, false);
+  cable(112 * D, cx - R * 1.05, H + 12, 30 * u, 5.6 * u, true);
+  cable(150 * D, cx - R * 1.95, H + 12, 40 * u, 3.4 * u, false);
+
+  // ---- the socket: a low-poly rusted flange
+  var SIDES = 20, seg = Math.PI * 2 / SIDES, top = 11 * u;
+  var reach = Math.ceil(R * 1.75);
+  for (y = Math.max(0, Math.floor(cy - reach)); y < Math.min(H, cy + reach); y++)
+  for (x = Math.max(0, Math.floor(cx - reach)); x < Math.min(W, cx + reach); x++) {
+    var dx = x + 0.5 - cx, dy = y + 0.5 - cy, r = Math.sqrt(dx * dx + dy * dy) / R, th = Math.atan2(dy, dx);
+    i = y * W + x;
+    var loc = ((th % seg) + seg) % seg - seg / 2, rp = r * Math.cos(loc) / Math.cos(seg / 2);
+    // four clamps bite into the wall outside the ring
+    var ca = ((th + Math.PI / 4) % (Math.PI / 2) + Math.PI / 2) % (Math.PI / 2) - Math.PI / 4;
+    var side = Math.abs(Math.sin(ca - Math.PI / 4 + (ca > 0 ? 0 : Math.PI / 2))) ;
+    var diag = Math.abs(Math.abs(Math.abs(th) - Math.PI / 2) - Math.PI / 4);   // 0 on the diagonals
+    var across = r * Math.sin(diag), along = r * Math.cos(diag);
+    var clampOn = across < 0.13 && along > 1.2 && along < 1.60;
+    if (rp > 1.43 && !clampOn) {
+      if (rp < 1.50) s.shade(i, 0.45 + 0.55 * (rp - 1.43) / 0.07);
+      continue;
+    }
+    var g1 = fbm(x * 0.055 / u + 11, y * 0.055 / u + 4, 5), g2 = fbm(x * 0.22, y * 0.22 + 9, 3), z = 0;
+    var worn = 0;
+    if (r < 1.0) z = -6;
+    else if (rp < 1.075) z = -4 + 5 * smooth(1.0, 1.04, rp);                    // rotten gasket
+    else if (rp < 1.13) z = lerp(3, top, (rp - 1.075) / 0.055);
+    else if (rp < 1.345) z = top;
+    else z = lerp(top, 3, clamp((rp - 1.345) / 0.085, 0, 1));
+    worn = Math.max(smooth(0.022, 0.0, Math.abs(rp - 1.135)), smooth(0.020, 0.0, Math.abs(rp - 1.342)));
+    // grooves machined between the bolts
+    var tenth = Math.PI / 5, gl = Math.abs(((th % tenth) + tenth) % tenth - tenth / 2) * r;
+    var groove = rp > 1.15 && rp < 1.33 && gl > 0.0 && Math.abs(gl - 0.0) < 0.012;
+    if (clampOn) {
+      var ce = Math.min(0.13 - across, 1.60 - along, along - 1.2);
+      z = Math.max(z, top + 4 * u * smooth(0, 0.03, ce));
+      if (ce < 0.035) worn = Math.max(worn, 0.8);
+    }
+    s.z[i] = z + g2 * 1.5 - (groove && !clampOn ? 3 : 0);
+    s.rgb[i * 3] = 0.31; s.rgb[i * 3 + 1] = 0.265; s.rgb[i * 3 + 2] = 0.20;
+    s.paint(i, 0.49, 0.22, 0.085, 0.95 * smooth(0.40, 0.58, g1));
+    s.paint(i, 0.22, 0.085, 0.04, 0.9 * smooth(0.56, 0.72, g1));
+    s.paint(i, 0.21, 0.25, 0.11, 0.6 * smooth(0.56, 0.72, fbm(x * 0.09 + 70, y * 0.03, 3)));
+    s.shade(i, 0.65 + 0.7 * g2);
+    s.paint(i, 0.72, 0.63, 0.45, worn * 0.75 * smooth(0.38, 0.58, g2));
+    s.gloss[i] = 0.42 * smooth(0.6, 0.42, g1);
+    if (groove && !clampOn) s.shade(i, 0.3);
+    if (rp < 1.075) {
+      s.paint(i, 0.25, 0.065, 0.05, 1); s.shade(i, 0.35 + g2 * 0.8); s.gloss[i] = 0.5;
+      if (r < 1.02) s.shade(i, 0.25);
+    }
+  }
+  // hex bolts: ten on the ring, one on each clamp
+  function bolt(bx, by, br, turn, base) {
+    s.segment(bx, by, bx, by + br * 3.4, br * 0.8, function (i, d, t) {          // rust run
+      s.paint(i, 0.26, 0.09, 0.035, 0.6 * (1 - t) * clamp(1 - d / br, 0, 1));
+    });
+    s.segment(bx, by, bx + 0.01, by, br + 2, function (i, d) {
+      var ex = i % W + 0.5 - bx, ey = Math.floor(i / W) + 0.5 - by, a = Math.atan2(ey, ex) + turn, six = Math.PI / 3;
+      var hx = d * Math.cos(((a % six) + six) % six - six / 2) / 0.90;
+      if (hx > br) { s.shade(i, 0.5); return; }
+      s.z[i] = base + 4.2 * u * smooth(0, 0.25, 1 - hx / br);
+      s.paint(i, 0.38, 0.31, 0.22, 1);
+      s.paint(i, 0.42, 0.18, 0.07, smooth(0.4, 0.6, fbm(ex * 0.3 + bx, ey * 0.3 + by, 2)));
+      if (hx > br * 0.72) s.paint(i, 0.62, 0.53, 0.38, 0.5);
+      if (d < br * 0.36) { s.z[i] -= 3 * u; s.shade(i, 0.25); }
+      s.gloss[i] = 0.6;
+    });
+  }
+  for (k = 0; k < 10; k++) {
+    var ba = (k + 0.0) / 10 * Math.PI * 2;
+    bolt(cx + Math.cos(ba) * R * 1.24, cy + Math.sin(ba) * R * 1.24, 5.6 * u, rng() * 6, top);
+  }
+  for (k = 0; k < 4; k++) {
+    var qa = Math.PI / 4 + k * Math.PI / 2;
+    bolt(cx + Math.cos(qa) * R * 1.485, cy + Math.sin(qa) * R * 1.485, 6.2 * u, rng() * 6, top + 4 * u);
+  }
+
+  // ---- veins, dendrites, traces and cell bodies, draped over everything
+  var ground = Float32Array.from(s.z);
+  for (i = 0; i < net.n; i++) {
+    var p = net.parent[i];
+    if (p < 0) continue;
+    var tr = net.trace[i], ra = net.rad[p], rb = net.rad[i];
+    if (tr) ra = rb;
+    var far = smooth(R * 1.5, R * 2.7, net.dist[i]);        // vein -> neuron
+    s.segment(net.x[p], net.y[p], net.x[i], net.y[i], Math.max(ra, rb) + 1.6, function (j, d, t) {
+      var rr = lerp(ra, rb, t);
+      if (d > rr + 0.25) { if (s.z[j] <= ground[j]) s.shade(j, tr ? 0.9 : 0.80); return; }
+      var h = ground[j] + (tr ? 0.7 : 1.7 * rr * Math.sqrt(Math.max(0, 1 - d * d / ((rr + 0.3) * (rr + 0.3)))) + 0.5);
+      if (h <= s.z[j]) return;
+      s.z[j] = h;
+      if (tr) { s.paint(j, 0.36, 0.46, 0.20, 0.95); s.gloss[j] = 0.25; }
+      else {
+        s.paint(j, lerp(0.48, 0.50, far), lerp(0.115, 0.52, far), lerp(0.085, 0.28, far), 0.95);
+        s.gloss[j] = lerp(0.55, 0.22, far);
+      }
+    });
+  }
+  net.somas.forEach(function (c) {
+    var j, a;
+    if (c.pad) {
+      s.segment(c.x, c.y, c.x + 0.01, c.y, 3, function (i, d) {
+        if (d > 2.6) return;
+        s.z[i] = ground[i] + 1.4;
+        s.paint(i, 0.46, 0.40, 0.24, 1);
+        if (d < 1.1) s.paint(i, 0.05, 0.04, 0.03, 1);
+      });
+      return;
+    }
+    for (j = 0; j < 6; j++) {                               // short spines
+      a = (j + rng() * 0.7) / 6 * Math.PI * 2;
+      var sl = c.r + 2 + rng() * 4;
+      s.segment(c.x, c.y, c.x + Math.cos(a) * sl, c.y + Math.sin(a) * sl, 0.8, function (i) {
+        s.z[i] = Math.max(s.z[i], ground[i] + 1.3); s.paint(i, 0.33, 0.33, 0.16, 0.9);
+      });
+    }
+    s.segment(c.x, c.y, c.x + 0.01, c.y, c.r + 0.4, function (i, d) {
+      s.z[i] = ground[i] + 1 + 1.7 * c.r * Math.sqrt(Math.max(0, 1 - d * d / ((c.r + 0.4) * (c.r + 0.4))));
+      s.paint(i, 0.47, 0.44, 0.24, 1);
+      if (d < c.r * 0.42) s.paint(i, 0.30, 0.06, 0.05, 0.9);
+      s.gloss[i] = 0.4;
+    });
+  });
+
+  for (y = 0; y < H; y++) for (x = 0; x < W; x++) {
+    var f = iconFade(x);
+    if (f < 1) { s.paint(y * W + x, 0.085, 0.078, 0.066, 0.72 * (1 - f)); s.gloss[y * W + x] *= f; }
+  }
+  return s.toTextures(0.55, true, function (x) { return 0.25 + 0.75 * iconFade(x); });
+}
+
+/* ======================================================================
+   WEBGL
+   ====================================================================== */
+var canvas = document.getElementById('c');
+var gl = null, prog = {}, tex = {}, sceneFbo = null, quadBuf = null, glowBuf = null;
+var glowData = new Float32Array(6 * 4096);
+var ballPixels = null, lidPixels = null;
+
+function compile(vsId, fsId) {
+  var p = gl.createProgram();
+  [[gl.VERTEX_SHADER, vsId], [gl.FRAGMENT_SHADER, fsId]].forEach(function (s) {
+    var sh = gl.createShader(s[0]);
+    gl.shaderSource(sh, document.getElementById(s[1]).textContent.trim());
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS) && !gl.isContextLost()) throw new Error(s[1] + ': ' + gl.getShaderInfoLog(sh));
+    gl.attachShader(p, sh);
+  });
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS) && !gl.isContextLost()) throw new Error(gl.getProgramInfoLog(p));
+  var out = { p: p, u: {}, a: {} }, n, i, info;
+  n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS) || 0;
+  for (i = 0; i < n; i++) { info = gl.getActiveUniform(p, i); out.u[info.name.replace('[0]', '')] = gl.getUniformLocation(p, info.name); }
+  n = gl.getProgramParameter(p, gl.ACTIVE_ATTRIBUTES) || 0;
+  for (i = 0; i < n; i++) { info = gl.getActiveAttrib(p, i); out.a[info.name] = gl.getAttribLocation(p, info.name); }
+  return out;
+}
+function upload(name, w, h, pixels, filter) {
+  if (!tex[name]) tex[name] = gl.createTexture();
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, tex[name]);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter || gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter || gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+}
+function initGL() {
+  tex = {};
+  prog.scene = compile('vsQuad', 'fsScene');
+  prog.glow = compile('vsGlow', 'fsGlow');
+  prog.post = compile('vsQuad', 'fsPost');
+  quadBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  glowBuf = gl.createBuffer();
+  sceneFbo = gl.createFramebuffer();
+  gl.disable(gl.DEPTH_TEST);
+  ballPixels = ballPixels || paintBall();
+  lidPixels = lidPixels || paintLids();
+  upload('ball', BALL, BALL, ballPixels);
+  upload('lidA', LID, LID, lidPixels.a);
+  upload('lidB', LID, LID, lidPixels.b);
+}
+
+/* Pick a whole-number pixel scale so every chunky pixel has the same size. */
+function layout() {
+  var dpr = window.devicePixelRatio || 1;
+  var W = Math.max(1, Math.round(window.innerWidth * dpr)), H = Math.max(1, Math.round(window.innerHeight * dpr));
+  var scale = Math.max(1, Math.round(Math.min(W, H) / 270));
+  view.dpr = dpr; view.scale = scale;
+  view.w = Math.max(16, Math.ceil(W / scale)); view.h = Math.max(16, Math.ceil(H / scale));
+  view.cx = Math.round(W / scale / 2); view.cy = Math.round(H / scale / 2);
+  view.R = Math.max(8, Math.min(settings.eyeSize / 200 * H / scale, 0.34 * W / scale));
+  canvas.width = view.w; canvas.height = view.h;
+  canvas.style.width = view.w * scale / dpr + 'px';
+  canvas.style.height = view.h * scale / dpr + 'px';
+  net = growNeurons();
+  var room = paintRoom();
+  if (gl.isContextLost()) return;
+  upload('wallA', view.w, view.h, room.a);
+  upload('wallB', view.w, view.h, room.b);
+  upload('scene', view.w, view.h, null);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, sceneFbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex.scene, 0);
+}
+
+var glow = [0.78, 0.08, 0.10], palette = new Float32Array(78);
+function buildPalette() {
+  glow = hexToRgb(settings.glowColor) || glow;
+  var fixed = [
+    [6, 5, 6], [14, 12, 12], [24, 20, 18], [36, 30, 26],                                    // near-black
+    [48, 24, 14], [74, 36, 18], [104, 52, 24], [138, 74, 34],                               // rust
+    [62, 54, 42], [92, 82, 62], [128, 114, 84], [168, 150, 110], [206, 190, 146],           // dirty bone
+    [108, 90, 50], [152, 128, 74],                                                          // old yellow
+    [20, 26, 16], [36, 46, 24], [60, 74, 36], [94, 110, 54],                                // sickly green
+    [40, 12, 11], [72, 18, 15]                                                              // dried blood
+  ];
+  for (var i = 0; i < 26; i++) for (var c = 0; c < 3; c++) {
+    var v;
+    if (i < 21) v = fixed[i][c] / 255;
+    else v = [glow[c] * 0.30, glow[c] * 0.52, glow[c] * 0.76, glow[c], lerp(glow[c], 1, 0.12)][i - 21];
+    palette[i * 3 + c] = v;
+  }
+}
+
+/* ======================================================================
+   STATE AND BEHAVIOUR
+   ====================================================================== */
+var mouse = { x: 0, y: 0, seen: false, travel: 0, speed: 0, idle: 0 };
+var eye = {
+  gx: 0, gy: 0, vx: 0, vy: 0,            // gaze (radians) and its velocity
+  twitchX: 0, twitchY: 0, nextTwitch: 1,
+  pupil: 0.34, ring: 0, open: 0, openV: 0,
+  drowsy: 0, asleep: false, wanderX: 0, wanderY: 0, nextWander: 0,
+  alert: 0, energy: 0, flinch: 0
+};
+var blink = { t: -1, close: 0.07, hold: 0.04, open: 0.16, again: false, next: 3 };
+var fx = { glitch: 0, wave: -1, clickCool: 0, rareT: -1, nextRare: rand(RARE_MIN, RARE_MAX), lamp: 1 };
+var time = 0;
+
+function startBlink(close, hold, open, again) {
+  blink.t = 0; blink.close = close; blink.hold = hold; blink.open = open; blink.again = again;
+}
+function lidClosure() {                   // 0 open .. 1 shut
+  if (blink.t < 0) return 0;
+  var t = blink.t;
+  if (t < blink.close) return t / blink.close;
+  t -= blink.close;
+  if (t < blink.hold) return 1;
+  t = (t - blink.hold) / blink.open;
+  return t >= 1 ? 0 : 1 - t * t * (3 - 2 * t);
+}
+
+function fire(soma, strength) {
+  if (soma.rest > 0 || net.pulses.length > 220) return;
+  soma.rest = rand(0.35, 0.8);
+  soma.glow = Math.max(soma.glow, strength);
+  net.pulses.push({ node: soma.node, t: 0, v: rand(85, 150), s: strength });
+}
+
+function onClick() {
+  if (fx.clickCool > 0) return;           // rapid clicking must not strobe
+  fx.clickCool = 1.3;
+  mouse.idle = 0; wake();
+  eye.flinch = 1;
+  startBlink(0.05, 0.34, 0.42, false);
+  // jerk away from the cursor
+  var dx = mouse.seen ? mouse.x - view.cx : 0, dy = mouse.seen ? mouse.y - view.cy : -1, l = Math.hypot(dx, dy) || 1;
+  eye.vx -= dx / l * 9; eye.vy -= dy / l * 9;
+  fx.glitch = 1;
+  fx.wave = view.R;
+}
+function wake() {
+  if (!eye.asleep) return;
+  eye.asleep = false;
+  eye.alert = 1;
+  if (blink.t >= 0 && fx.glitch <= 0) blink.t = -1;
+}
+
+function stepEye(dt) {
+  var R = view.R;
+  mouse.idle += dt;
+  if (!eye.asleep && mouse.idle > IDLE_AFTER) { eye.asleep = true; eye.nextWander = 0; }
+  eye.drowsy += ((eye.asleep ? 1 : 0) - eye.drowsy) * ease(eye.asleep ? 0.55 : 14, dt);
+  eye.alert = Math.max(0, eye.alert - dt * 0.9);
+  eye.flinch = Math.max(0, eye.flinch - dt * 2.2);
+  eye.energy *= Math.exp(-2.6 * dt);
+
+  // rare event: flicker, then a direct stare
+  var stare = false, lampTarget = 1;
+  if (fx.rareT < 0) {
+    fx.nextRare -= dt;
+    if (fx.nextRare <= 0 && !eye.asleep && blink.t < 0) fx.rareT = 0;
+  } else {
+    var q = fx.rareT += dt;
+    if ((q > 0.10 && q < 0.32) || (q > 0.80 && q < 1.15)) lampTarget = 0.34;
+    else if (q < 2.3) lampTarget = 0.80;
+    stare = q > 0.65 && q < 2.05;
+    if (q > 2.6) { fx.rareT = -1; fx.nextRare = rand(RARE_MIN, RARE_MAX); }
+  }
+  fx.lamp += (lampTarget - fx.lamp) * ease(16, dt);
+
+  // where to look
+  var tx = 0, ty = 0, far = 0.5;
+  if (stare) far = 0;
+  else if (eye.asleep) {
+    eye.nextWander -= dt;
+    if (eye.nextWander <= 0) {
+      eye.nextWander = rand(3, 6.5);
+      var wa = rand(0, Math.PI * 2), wr = rand(0.1, 0.5);
+      eye.wanderX = Math.cos(wa) * wr; eye.wanderY = Math.sin(wa) * wr * 0.45 + 0.08;
+    }
+    tx = eye.wanderX; ty = eye.wanderY; far = 0.85;
+  } else if (mouse.seen) {
+    var dx = (mouse.x - view.cx) / R, dy = (mouse.y - view.cy) / R, d = Math.hypot(dx, dy);
+    if (d > 1e-4) {
+      var a = MAX_GAZE * Math.tanh(d / MAX_GAZE);
+      tx = dx / d * a; ty = dy / d * a;
+    }
+    far = smooth(0.35, 2.6, d);
+  }
+  // tiny involuntary twitches
+  eye.nextTwitch -= dt;
+  if (eye.nextTwitch <= 0) {
+    eye.nextTwitch = rand(0.35, 2.2);
+    var amp = stare ? 0 : eye.asleep ? 0.008 : rand(0.008, 0.042);
+    var ta = rand(0, Math.PI * 2);
+    eye.twitchX = Math.cos(ta) * amp; eye.twitchY = Math.sin(ta) * amp;
+  }
+  tx += eye.twitchX; ty += eye.twitchY;
+
+  // under-damped spring: slight lag, small overshoot
+  var om = 5 + settings.followSpeed / 100 * 20, zeta = 0.62;
+  if (eye.asleep) { om = 1.6; zeta = 1; }
+  if (eye.alert > 0.5 || stare) om = Math.max(om, 22);
+  var steps = Math.ceil(dt / 0.008), h = dt / steps;
+  for (var i = 0; i < steps; i++) {
+    eye.vx += ((tx - eye.gx) * om * om - 2 * zeta * om * eye.vx) * h;
+    eye.vy += ((ty - eye.gy) * om * om - 2 * zeta * om * eye.vy) * h;
+    eye.gx += eye.vx * h; eye.gy += eye.vy * h;
+  }
+  var g = Math.hypot(eye.gx, eye.gy);
+  if (g > HARD_GAZE) {                    // the iris may never leave the ball
+    eye.gx *= HARD_GAZE / g; eye.gy *= HARD_GAZE / g; eye.vx *= 0.5; eye.vy *= 0.5;
+  }
+
+  // pupil: tight when the cursor is close, wide when it is far away
+  var pt = lerp(0.17, 0.52, far) - 0.10 * eye.flinch - 0.05 * eye.alert + 0.012 * Math.sin(time * 1.7);
+  var before = eye.pupil;
+  eye.pupil += (clamp(pt, 0.12, 0.56) - eye.pupil) * ease(eye.asleep ? 1.2 : 6, dt);
+  eye.ring += (eye.pupil - before) * 3.2 + dt * 0.012;
+
+  // lids
+  if (blink.t >= 0) {
+    blink.t += dt;
+    if (blink.t > blink.close + blink.hold + blink.open) {
+      blink.t = -1;
+      if (blink.again) startBlink(0.06, 0.03, 0.15, false);
+    }
+  }
+  if (settings.blinking && blink.t < 0 && !stare) {
+    blink.next -= dt;
+    if (blink.next <= 0) {
+      if (eye.asleep) { startBlink(0.45, 0.35, 0.8, false); blink.next = rand(3.5, 8); }
+      else { startBlink(0.07, 0.04, 0.17, Math.random() < 0.2); blink.next = rand(2.2, 8.5); }
+    }
+  }
+  var want = lerp(1, 0.44 + 0.05 * Math.sin(time * 0.6), eye.drowsy) + 0.20 * eye.alert - 0.35 * eye.flinch;
+  if (stare) want = 1.18;
+  var lo = 13, n = Math.ceil(dt / 0.01), hh = dt / n;
+  for (i = 0; i < n; i++) {
+    eye.openV += ((want - eye.open) * lo * lo - 2 * 0.72 * lo * eye.openV) * hh;
+    eye.open += eye.openV * hh;
+  }
+}
+
+function stepNeurons(dt) {
+  var R = view.R, i, k, c;
+  // cursor speed in eye radii per second, smoothed
+  var sp = mouse.travel / Math.max(dt, 0.001) / R; mouse.travel = 0;
+  mouse.speed += (Math.min(sp, 14) - mouse.speed) * ease(sp > mouse.speed ? 18 : 4, dt);
+
+  var cool = Math.exp(-3.4 * dt), heat = net.heat;
+  for (i = 0; i < net.n; i++) heat[i] = heat[i] > 0.01 ? heat[i] * cool : 0;
+
+  var wave0 = fx.wave;
+  if (wave0 >= 0) {
+    fx.wave += dt * Math.max(view.w, view.h) * 0.62;
+    for (i = 0; i < net.n; i++) if (net.dist[i] >= wave0 && net.dist[i] < fx.wave) heat[i] = 1;
+  }
+  var reach = R * 1.15, drive = mouse.idle < 4 ? 1 : Math.max(0, 1 - (mouse.idle - 4) / 4);
+  for (k = 0; k < net.somas.length; k++) {
+    c = net.somas[k];
+    c.rest -= dt;
+    var near = 0;
+    if (mouse.seen) near = smooth(reach, reach * 0.15, Math.hypot(c.x - mouse.x, c.y - mouse.y)) * drive;
+    c.glow = Math.max(c.glow * Math.exp(-2.4 * dt), near * 0.62);
+    var rate = 0.028 * (1 - 0.6 * eye.drowsy) + near * (0.5 + 1.1 * mouse.speed);
+    if (Math.random() < rate * dt) fire(c, 0.55 + 0.45 * Math.max(near, Math.random() * 0.5));
+    if (wave0 >= 0) {
+      var sd = net.dist[c.node];
+      if (sd >= wave0 && sd < fx.wave) { c.glow = 1; if (Math.random() < 0.6) { c.rest = 0; fire(c, 1); } }
+    }
+  }
+  if (fx.wave > Math.hypot(view.w, view.h) * 0.55) fx.wave = -1;
+
+  // pulses run from node to parent until they reach the eye
+  for (k = net.pulses.length - 1; k >= 0; k--) {
+    var p = net.pulses[k], left = p.v * dt;
+    while (left > 0) {
+      var up = net.parent[p.node];
+      if (up < 0) { eye.energy = Math.min(1, eye.energy + 0.10 * p.s); net.pulses.splice(k, 1); break; }
+      var len = Math.hypot(net.x[up] - net.x[p.node], net.y[up] - net.y[p.node]) || 1;
+      heat[p.node] = Math.max(heat[p.node], p.s);
+      if (left < (1 - p.t) * len) { p.t += left / len; left = 0; }
+      else {
+        left -= (1 - p.t) * len; p.t = 0; p.node = up;
+        var so = net.somaAt[up];
+        if (so >= 0) net.somas[so].glow = Math.max(net.somas[so].glow, p.s * 0.8);
+      }
+    }
+  }
+}
+
+/* ======================================================================
+   DRAWING
+   ====================================================================== */
+var glowCount = 0;
+function vert(x, y, k, size) {
+  var o = glowCount * 6;
+  if (o + 6 > glowData.length) { var bigger = new Float32Array(glowData.length * 2); bigger.set(glowData); glowData = bigger; }
+  glowData[o] = x; glowData[o + 1] = y;
+  glowData[o + 2] = glow[0] * k; glowData[o + 3] = glow[1] * k; glowData[o + 4] = glow[2] * k; glowData[o + 5] = size;
+  glowCount++;
+}
+function jit(i, tick) {                    // vertices snap to pixels and shiver
+  return lattice[(i * 31 + tick * 977) & 65535] < 0.12 ? 1 : 0;
+}
+function drawNeurons(tick) {
+  var i, k, lines;
+  glowCount = 0;
+  for (i = 0; i < net.n; i++) {
+    var p = net.parent[i], h = net.heat[i];
+    if (p < 0 || h < 0.03) continue;
+    var ax = Math.floor(net.x[i]) + 0.5 + jit(i, tick), ay = Math.floor(net.y[i]) + 0.5;
+    var bx = Math.floor(net.x[p]) + 0.5 + jit(p, tick), by = Math.floor(net.y[p]) + 0.5;
+    var dx = bx - ax, dy = by - ay, l = Math.hypot(dx, dy);
+    if (l < 0.5) continue;
+    var w = Math.max(0.72, net.rad[i] * 0.8) / l, nx = -dy * w, ny = dx * w, b = h * net.fade[i] * 0.95;
+    vert(ax + nx, ay + ny, b, 0); vert(ax - nx, ay - ny, b, 0); vert(bx + nx, by + ny, b, 0);
+    vert(bx + nx, by + ny, b, 0); vert(ax - nx, ay - ny, b, 0); vert(bx - nx, by - ny, b, 0);
+  }
+  lines = glowCount;
+  for (k = 0; k < net.somas.length; k++) {
+    var c = net.somas[k], g = (0.13 + c.glow) * c.fade;
+    vert(c.x, c.y, g * 0.55, (c.pad ? 11 : 20) + 12 * c.glow);
+    vert(c.x, c.y, g * 1.2, c.pad ? 4 : c.r * 2.2);
+  }
+  for (k = 0; k < net.pulses.length; k++) {
+    var q = net.pulses[k], up = net.parent[q.node];
+    if (up < 0) continue;
+    var x = lerp(net.x[q.node], net.x[up], q.t), y = lerp(net.y[q.node], net.y[up], q.t), f = net.fade[q.node] * q.s;
+    vert(x, y, 0.45 * f, 17); vert(x, y, 1.9 * f, 6);
+  }
+  if (!glowCount) return;
+  var P = prog.glow;
+  gl.useProgram(P.p);
+  gl.bindBuffer(gl.ARRAY_BUFFER, glowBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, glowData.subarray(0, glowCount * 6), gl.DYNAMIC_DRAW);
+  gl.enableVertexAttribArray(P.a.aPos); gl.enableVertexAttribArray(P.a.aCol);
+  gl.vertexAttribPointer(P.a.aPos, 2, gl.FLOAT, false, 24, 0);
+  gl.vertexAttribPointer(P.a.aCol, 4, gl.FLOAT, false, 24, 8);
+  gl.uniform2f(P.u.uRes, view.w, view.h);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
+  gl.uniform1f(P.u.uPoints, 0); gl.drawArrays(gl.TRIANGLES, 0, lines);
+  gl.uniform1f(P.u.uPoints, 1); gl.drawArrays(gl.POINTS, lines, glowCount - lines);
+  gl.disable(gl.BLEND);
+  gl.disableVertexAttribArray(P.a.aPos); gl.disableVertexAttribArray(P.a.aCol);
+}
+function bind(P, name, unit, t) {
+  gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t); gl.uniform1i(P.u[name], unit);
+}
+function fullscreen(P) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+  gl.enableVertexAttribArray(P.a.aPos);
+  gl.vertexAttribPointer(P.a.aPos, 2, gl.FLOAT, false, 0, 0);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.disableVertexAttribArray(P.a.aPos);
+}
+function draw() {
+  var P = prog.scene, slow = Math.floor(time * 5) % 997, fast = Math.floor(time * 12) % 997;
+  gl.viewport(0, 0, view.w, view.h);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, sceneFbo);
+  gl.useProgram(P.p);
+  bind(P, 'uWallA', 0, tex.wallA); bind(P, 'uWallB', 1, tex.wallB); bind(P, 'uBall', 2, tex.ball);
+  bind(P, 'uLidA', 3, tex.lidA); bind(P, 'uLidB', 4, tex.lidB);
+  var a = Math.hypot(eye.gx, eye.gy), dx = a > 1e-5 ? eye.gx / a : 1, dy = a > 1e-5 ? eye.gy / a : 0;
+  var open = clamp(eye.open, 0, 1.25) * (1 - lidClosure()), mid = 0.14;
+  // lids ride along with the gaze, as real ones do
+  gl.uniform2f(P.u.uLids, lerp(mid, -0.68 + 0.42 * eye.gy, open), lerp(mid, 0.66 + 0.36 * eye.gy, open));
+  gl.uniform2f(P.u.uRes, view.w, view.h);
+  gl.uniform2f(P.u.uCenter, view.cx, view.cy);
+  gl.uniform1f(P.u.uR, view.R);
+  gl.uniform1f(P.u.uTick, slow);
+  gl.uniform1f(P.u.uTime, time % 1000);
+  gl.uniform4f(P.u.uGaze, dx, dy, Math.sin(a), Math.cos(a));
+  gl.uniform1f(P.u.uPupil, eye.pupil);
+  gl.uniform1f(P.u.uRing, eye.ring % (Math.PI * 4));
+  gl.uniform1f(P.u.uLamp, fx.lamp * (0.97 + 0.03 * Math.sin(time * 2.1) * Math.sin(time * 0.73)));
+  gl.uniform1f(P.u.uEnergy, eye.energy);
+  gl.uniform3fv(P.u.uGlow, glow);
+  fullscreen(P);
+  drawNeurons(slow);
+
+  P = prog.post;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.useProgram(P.p);
+  bind(P, 'uScene', 0, tex.scene);
+  gl.uniform2f(P.u.uRes, view.w, view.h);
+  gl.uniform1f(P.u.uTick, fast);
+  gl.uniform1f(P.u.uGrain, settings.grain / 100 * 0.24);
+  gl.uniform1f(P.u.uGlitch, clamp(fx.glitch, 0, 1) * settings.glitchStrength / 100);
+  gl.uniform3fv(P.u.uPal, palette);
+  fullscreen(P);
+}
+
+/* ======================================================================
+   MAIN LOOP: at most 30 frames per second, stops completely when paused
+   ====================================================================== */
+var raf = 0, last = 0, paused = false, ready = false, relayoutTimer = 0;
+function frame(now) {
+  raf = requestAnimationFrame(frame);
+  if (now - last < FRAME_MS - 0.5) return;
+  var dt = Math.min((now - last) / 1000, 0.1);
+  last = now;
+  time += dt;
+  fx.clickCool = Math.max(0, fx.clickCool - dt);
+  fx.glitch = Math.max(0, fx.glitch - dt * 2.4);
+  stepEye(dt);
+  stepNeurons(dt);
+  draw();
+}
+function run() {
+  if (raf || paused || !ready) return;
+  last = performance.now() - FRAME_MS;
+  raf = requestAnimationFrame(frame);
+}
+function halt() { cancelAnimationFrame(raf); raf = 0; }
+function relayout(delay) {
+  clearTimeout(relayoutTimer);
+  relayoutTimer = setTimeout(function () {
+    if (!ready) return;
+    fx.wave = -1;
+    layout();
+    if (paused) draw();
+  }, delay);
+}
+
+window.addEventListener('mousemove', function (e) {
+  var k = view.dpr / view.scale, x = e.clientX * k, y = e.clientY * k;
+  if (mouse.seen && x === mouse.x && y === mouse.y) return;   // not a real move
+  if (mouse.seen) mouse.travel += Math.hypot(x - mouse.x, y - mouse.y);
+  mouse.x = x; mouse.y = y; mouse.seen = true; mouse.idle = 0;
+  wake();
+});
+window.addEventListener('mousedown', onClick);
+window.addEventListener('resize', function () { relayout(120); });
+canvas.addEventListener('webglcontextlost', function (e) { e.preventDefault(); ready = false; halt(); });
+canvas.addEventListener('webglcontextrestored', function () { initGL(); layout(); ready = true; run(); });
+
+/* ======================================================================
+   LIVELY WALLPAPER HOOKS
+   ====================================================================== */
+window.livelyPropertyListener = function (name, val) {
+  if (!Object.prototype.hasOwnProperty.call(settings, name)) return;
+  var old = settings[name];
+  if (name === 'blinking') settings.blinking = val === true || String(val).toLowerCase() === 'true';
+  else if (name === 'glowColor') { if (hexToRgb(val)) { settings.glowColor = String(val); buildPalette(); } }
+  else {
+    var limits = name === 'eyeSize' ? [30, 80] : [0, 100], num = parseFloat(val);
+    if (isFinite(num)) settings[name] = clamp(num, limits[0], limits[1]);
+  }
+  if (settings[name] === old) return;
+  if (name === 'eyeSize' || name === 'neuronAmount') relayout(180);
+  else if (paused && ready) draw();
+};
+window.livelyWallpaperPlaybackChanged = function (data) {
+  var state = typeof data === 'string' ? JSON.parse(data) : data;
+  paused = !!(state && state.IsPaused);
+  if (paused) halt(); else run();
+};
+
+/* ====================================================================== */
+buildPalette();
+gl = canvas.getContext('webgl', { alpha: false, antialias: false, depth: false, stencil: false, powerPreference: 'low-power' });
+if (!gl) document.getElementById('nogl').style.display = 'block';
+else { initGL(); layout(); ready = true; run(); }
+})();
+</script>
+</body>
+</html>

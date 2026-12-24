@@ -1,0 +1,14 @@
+{
+  "AppVersion": "2.0.6.1",
+  "Title": "The Eye",
+  "Thumbnail": "thumbnail.jpg",
+  "Preview": null,
+  "Desc": "A giant half-organic, half-machine horror eye that follows your cursor, wired into a wall of firing neurons. Retro low-resolution look.",
+  "Author": "Megamemi2010",
+  "License": null,
+  "Contact": "https://github.com/Megamemi2010/EYE-wallpaper",
+  "Type": 1,
+  "FileName": "index.html",
+  "Arguments": "--pause-event true",
+  "IsAbsolutePath": false
+}

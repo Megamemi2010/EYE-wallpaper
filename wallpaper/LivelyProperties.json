@@ -1,0 +1,58 @@
+{
+  "eyeSize": {
+    "max": 80,
+    "min": 30,
+    "step": 1,
+    "text": "Eye size (% of screen height)",
+    "type": "slider",
+    "help": "How much of the screen height the eye fills",
+    "value": 60
+  },
+  "followSpeed": {
+    "max": 100,
+    "min": 0,
+    "step": 1,
+    "text": "Follow speed",
+    "type": "slider",
+    "help": "How quickly the eye chases the cursor",
+    "value": 50
+  },
+  "neuronAmount": {
+    "max": 100,
+    "min": 0,
+    "step": 1,
+    "text": "Neuron amount",
+    "type": "slider",
+    "help": "How dense the neuron network is",
+    "value": 50
+  },
+  "grain": {
+    "max": 100,
+    "min": 0,
+    "step": 1,
+    "text": "Film grain",
+    "type": "slider",
+    "help": "Strength of the film grain",
+    "value": 35
+  },
+  "glitchStrength": {
+    "max": 100,
+    "min": 0,
+    "step": 1,
+    "text": "Glitch strength",
+    "type": "slider",
+    "help": "Strength of the screen glitch when you click",
+    "value": 60
+  },
+  "glowColor": {
+    "text": "Glow colour",
+    "type": "color",
+    "value": "#C8141A"
+  },
+  "blinking": {
+    "text": "Blinking",
+    "type": "checkbox",
+    "help": "Random blinks",
+    "value": true
+  }
+}
