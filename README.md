@@ -1,7 +1,8 @@
 # The Eye
 
 An interactive live wallpaper for Windows: one big, realistic eye that follows the
-cursor and has moods, in front of faint rows of code. It runs in
+cursor and has moods, in front of faint rows of code.
+Everything is drawn in chunky retro pixels with a small, dithered palette. It runs in
 [Lively Wallpaper](https://github.com/rocksdanister/lively) and in any browser
 with WebGL. No libraries, no internet connection needed.
 
@@ -25,7 +26,7 @@ put in the address there, for example `index.html?mood=2&colorTheme=5`.
 | Normal | amber slit-pupil eye on black, with red code | nothing special is happening |
 | Happy | Frutiger Aero: blue-green eye, sky, grass, bubbles | you stroke the eye gently, or return after it was sad |
 | Sad | drooping blue eye, rain and a tear | the mouse has been still for a minute |
-| Angry | narrow red eye, gritty low-resolution retro | you click a lot or shake the mouse |
+| Angry | narrow, slanted red eye, extra grain, glitches when clicked | you click a lot or shake the mouse |
 
 ## Files
 

@@ -62,13 +62,22 @@
     "help": "Amount and brightness of the code behind the eye",
     "value": 50
   },
+  "pixelSize": {
+    "max": 8,
+    "min": 1,
+    "step": 1,
+    "text": "Pixel size",
+    "type": "slider",
+    "help": "4 is the classic look, 1 turns the pixels off",
+    "value": 4
+  },
   "grain": {
     "max": 100,
     "min": 0,
     "step": 1,
-    "text": "Film grain (angry)",
+    "text": "Film grain",
     "type": "slider",
-    "help": "Strength of the film grain in the angry mood",
+    "help": "Strength of the film grain; strongest in the angry mood",
     "value": 35
   },
   "glitchStrength": {

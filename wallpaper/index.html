@@ -16,8 +16,8 @@
 
 <!-- =====================================================================
      SHADERS
-     Pass 1 draws the background and the eye. Pass 2 adds the retro look
-     (big pixels, dithering, grain, scanlines), which only the angry mood uses.
+     Pass 1 draws the background and the eye at a low resolution. Pass 2 adds
+     the retro look: big pixels, dithering, a small palette, grain, scanlines.
      In between, the eyelashes are drawn as thin triangles.
      Coordinates run top-down everywhere except in the last pass.
      ===================================================================== -->
@@ -38,6 +38,7 @@ uniform vec4 uLid2;             // slant, openness, smile bulge, fold depth
 uniform vec4 uPup;              // size, slit amount, self-glow, wetness
 uniform float uLamp, uEnergy, uWave, uTear, uText;
 uniform vec3 uMouse;            // x, y in canvas pixels, activity 0..1
+uniform vec3 uGrid;             // size of the code picture, size of its pixels
 uniform vec3 uBubble[13];       // x, y, radius in screen heights
 uniform sampler2D uIrisTex, uWhiteTex, uSkinTex, uCode;
 
@@ -134,8 +135,8 @@ vec3 background(vec2 px) {
 
   // rows of code; they light up near the cursor and pulses run to the eye
   if (uText > 0.003) {
-    float ink = texture2D(uCode, uv).r;
-    float row = floor(px.y / uRes.y * 45.0), side = sign(px.x - uCenter.x);
+    float ink = texture2D(uCode, (floor(px / uGrid.z) + 0.5) / uGrid.xy).r;
+    float row = floor(px.y / uGrid.z / 7.0), side = sign(px.x - uCenter.x);
     float far = abs(px.x - uCenter.x) / uRes.x * 2.0;
     float ph = fract(hash(vec2(row, side + 2.0)) + uTime * (0.05 + 0.07 * hash(vec2(row, 7.0))));
     float d = far - (1.0 - ph) * 1.3;
@@ -363,8 +364,8 @@ void main() {
 precision highp float;
 uniform sampler2D uScene;
 uniform vec2 uRes, uCells;      // canvas size, size of the low-res image
-uniform float uPix, uRetro, uTick, uGrain, uGlitch;
-uniform vec3 uPal[26];
+uniform float uPix, uFine, uRetro, uTick, uGrain, uGlitch;
+uniform vec3 uPal[40];
 
 float hash(vec2 p) {
   vec3 q = fract(vec3(p.xyx) * 0.1031);
@@ -382,11 +383,12 @@ void main() {
     if (hash(vec2(band, uTick)) < uGlitch * 0.7) s.x += floor((hash(vec2(band, uTick + 9.0)) - 0.5) * 60.0 * uGlitch * k);
     split = floor(uGlitch * 4.0 * k + 0.5);
   }
+  // the scene has uFine x uFine samples per pixel; linear filtering averages them
   vec2 hi = uCells - 0.5;
-  vec3 col = texture2D(uScene, clamp(s, vec2(0.5), hi) / uRes).rgb;
+  vec3 col = texture2D(uScene, clamp(s, vec2(0.5), hi) * uFine / uRes).rgb;
   if (split > 0.0) {
-    col.r = texture2D(uScene, clamp(s + vec2(split, 0.0), vec2(0.5), hi) / uRes).r;
-    col.b = texture2D(uScene, clamp(s - vec2(split, 0.0), vec2(0.5), hi) / uRes).b;
+    col.r = texture2D(uScene, clamp(s + vec2(split, 0.0), vec2(0.5), hi) * uFine / uRes).r;
+    col.b = texture2D(uScene, clamp(s - vec2(split, 0.0), vec2(0.5), hi) * uFine / uRes).b;
   }
   if (uRetro > 0.004) {
     vec3 c = col;
@@ -394,7 +396,7 @@ void main() {
     c += (bayer4(px) - 0.47) * 0.085;
     vec3 best = uPal[0];
     float bd = 1e9;
-    for (int i = 0; i < 26; i++) {
+    for (int i = 0; i < 40; i++) {
       vec3 d = c - uPal[i];
       float k = dot(d * d, vec3(0.32, 0.46, 0.22));
       if (k < bd) { bd = k; best = uPal[i]; }
@@ -422,11 +424,12 @@ var settings = {
   eyeSize: 60,         // size of the eye, % of the screen height including lids
   followSpeed: 50,
   codeAmount: 50,      // brightness and amount of the background code
-  grain: 35,           // angry mood only
+  pixelSize: 4,        // 1 is smooth, 4 is about 480x270
+  grain: 35,
   glitchStrength: 60,  // angry mood only
   blinking: true
 };
-var LIMITS = { mood: [0, 4], colorTheme: [0, 8], eyeSize: [30, 80] };
+var LIMITS = { mood: [0, 4], colorTheme: [0, 8], eyeSize: [30, 80], pixelSize: [1, 8] };
 
 var FRAME_MS = 1000 / 30;
 var IDLE_AFTER = 20, SAD_AFTER = 60;    // seconds without mouse movement
@@ -446,7 +449,7 @@ var MOODS = [
     lid: [0.09, -0.06, 0.41, 0.31], lid2: [0, 0, 1], pup: [0.20, 0.50, 0.85, 0.42, 0.25], text: 1, speed: 1, look: 0 },
   { top: [10, 112, 214], bot: [150, 234, 255], skin: [120, 214, 255], white: [255, 255, 255], hair: [44, 30, 34],
     irisA: [210, 255, 130], irisM: [40, 200, 190], irisB: [6, 74, 140], glow: [235, 255, 255],
-    lid: [0.12, 0.02, 0.50, 0.17], lid2: [0, 0.8, 0.7], pup: [0.36, 0.56, 0, 0.12, 0.6], text: 0.22, speed: 1.15, look: 0 },
+    lid: [0.12, 0.02, 0.50, 0.17], lid2: [0, 0.8, 0.7], pup: [0.36, 0.56, 0, 0.12, 0.6], text: 0, speed: 1.15, look: 0 },
   { top: [16, 21, 34], bot: [46, 60, 86], skin: [104, 112, 146], white: [222, 228, 240], hair: [14, 15, 24],
     irisA: [190, 224, 250], irisM: [76, 128, 190], irisB: [18, 36, 78], glow: [120, 165, 225],
     lid: [0.02, 0.10, 0.31, 0.31], lid2: [-0.75, 0, 1.15], pup: [0.36, 0.54, 0, 0.05, 1], text: 0.5, speed: 0.55, look: 0.07 },
@@ -639,27 +642,41 @@ var CODE = [
   'const tears = mood === "sad" ? 1 : 0;', 'iris.tint(theme.colour ?? ember);', 'watch(["left", "right", "up", "down"]);', 'export default { seen: true };',
   'await dream.finish();', 'nerve.send({ from: cursor, to: eye, at: now });', 'x += (goal - x) * 0.18;', 'case "happy": sky(); bubbles(); break;'
 ];
+// A 3x5 pixel font: five octal digits per letter, one per row.
+var FONT = {
+  a: '25755', b: '65656', c: '34443', d: '65556', e: '74647', f: '74644', g: '34553', h: '55755', i: '72227', j: '11152',
+  k: '55655', l: '44447', m: '57755', n: '65555', o: '25552', p: '65644', q: '25563', r: '65655', s: '34216', t: '72222',
+  u: '55557', v: '55552', w: '55775', x: '55255', y: '55222', z: '71247',
+  0: '75557', 1: '26227', 2: '61247', 3: '61216', 4: '55711', 5: '74616', 6: '34757', 7: '71122', 8: '75757', 9: '75716',
+  '.': '00002', ',': '00024', ';': '02024', ':': '02020', '(': '12221', ')': '42224', '{': '32623', '}': '62326',
+  '[': '64446', ']': '31113', '=': '07070', '+': '02720', '-': '00700', '*': '05250', '/': '11244', '>': '42124',
+  '<': '12421', '?': '61202', '"': '55000', '|': '22222'
+};
 function paintCode(w, h) {
-  var c = newCanvas(w, h), g = c.getContext('2d'), rng = makeRng(12), row = h / 45;
-  g.fillStyle = '#000'; g.fillRect(0, 0, w, h);
-  g.font = Math.round(row * 0.66) + 'px Consolas, "Cascadia Mono", Menlo, "DejaVu Sans Mono", monospace';
-  g.textBaseline = 'middle';
-  for (var r = 0; r < 45; r++) {
-    var x = -rng() * w * 0.2;
+  var out = new Uint8Array(w * h * 4), rng = makeRng(12);
+  for (var top = 1; top < h; top += 7) {
+    var x = -Math.floor(rng() * w * 0.2);
     while (x < w) {
-      var s = CODE[Math.floor(rng() * CODE.length)];
-      if (rng() < 0.30 + settings.codeAmount / 100 * 0.65) { g.fillStyle = grey(0.45 + rng() * 0.55, 1); g.fillText(s, x, (r + 0.5) * row); }
-      x += g.measureText(s).width + row * (1 + rng() * 4);
+      var s = CODE[Math.floor(rng() * CODE.length)].toLowerCase(), ink = 115 + rng() * 140;
+      var shown = rng() < 0.30 + settings.codeAmount / 100 * 0.65;
+      for (var n = 0; n < s.length; n++, x += 4) {
+        var glyph = shown && FONT[s[n]];
+        if (glyph) for (var b = 0; b < 15; b++) {
+          var gx = x + b % 3, gy = top + Math.floor(b / 3);
+          if (gx >= 0 && gx < w && gy < h && (+glyph[Math.floor(b / 3)] >> (2 - b % 3)) & 1) out[(gy * w + gx) * 4] = ink;
+        }
+      }
+      x += 8 + Math.floor(rng() * 20);
     }
   }
-  return c;
+  return { w: w, h: h, data: out };
 }
 
 /* ======================================================================
    EYELASHES
    Positions use a virtual screen whose short side is 270 units.
    ====================================================================== */
-var view = { w: 480, h: 270, cx: 240, cy: 135, R: 124, cw: 1920, ch: 1080, unit: 4, pixMax: 3 };
+var view = { w: 480, h: 270, cx: 240, cy: 135, R: 124, cw: 1920, ch: 1080, unit: 4, pix: 4, codePx: 4 };
 var lashes = (function () {
   var rng = makeRng(8), out = [], i, t;
   function add(t, up, len, w) {
@@ -745,13 +762,15 @@ function layout() {
   var scale = Math.max(1, Math.round(m / 500) / 2);
   view.cw = Math.round(W / scale); view.ch = Math.round(H / scale);
   view.unit = Math.min(view.cw, view.ch) / 270;
-  view.pixMax = Math.max(1, Math.round(view.unit * 0.75));
+  view.codePx = Math.max(1, Math.round(view.unit));
+  view.pix = settings.pixelSize <= 1 ? 1 : Math.max(2, Math.round(view.unit * settings.pixelSize / 4));
   view.w = view.cw / view.unit; view.h = view.ch / view.unit;
   view.cx = view.w / 2; view.cy = view.h / 2;
   view.R = Math.min(settings.eyeSize / 100 * 0.94 * view.h, 0.42 * view.w);
   canvas.width = view.cw; canvas.height = view.ch;
-  upload('code', paintCode(view.cw, view.ch), gl.LINEAR, gl.CLAMP_TO_EDGE);
-  upload('scene', null, gl.NEAREST, gl.CLAMP_TO_EDGE);
+  view.codeW = Math.ceil(view.cw / view.codePx); view.codeH = Math.ceil(view.ch / view.codePx);
+  upload('code', paintCode(view.codeW, view.codeH), gl.NEAREST, gl.CLAMP_TO_EDGE);
+  upload('scene', null, gl.LINEAR, gl.CLAMP_TO_EDGE);
   gl.bindFramebuffer(gl.FRAMEBUFFER, sceneFbo);
   gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex.scene, 0);
 }
@@ -760,7 +779,7 @@ function layout() {
    MOOD STATE: `look` is the current blend of colours and shapes
    ====================================================================== */
 var weights = [1, 0, 0, 0];
-var look = {}, palette = new Float32Array(78);
+var look = {}, palette = new Float32Array(120);
 var feel = { mood: NORMAL, held: 0, annoyed: 0, joy: 0 };
 var COLORS = ['top', 'bot', 'skin', 'white', 'hair', 'irisA', 'irisM', 'irisB', 'glow'];
 var NUMBERS = ['text', 'speed', 'look'], LISTS = ['lid', 'lid2', 'pup'];
@@ -790,12 +809,19 @@ function blendLook() {
       look.irisA[c] = lerp(rgb[c], 1, 0.50); look.irisM[c] = rgb[c]; look.irisB[c] = rgb[c] * 0.26; look.glow[c] = lerp(rgb[c], 1, 0.25);
     }
   }
-  // the limited palette of the retro look: five ramps built from the current colours
-  if (weights[ANGRY] > 0.004) {
-    var ramps = [[look.skin, 1.15], [look.white, 1.0], [look.irisM, 1], [[0.40, 0.36, 0.24], 0.8], [look.irisA, 1]];
-    palette[0] = palette[1] = palette[2] = 0.02;
-    for (k = 0; k < 25; k++) for (c = 0; c < 3; c++)
-      palette[3 + k * 3 + c] = clamp(ramps[Math.floor(k / 5)][0][c] * ramps[Math.floor(k / 5)][1] * [0.14, 0.30, 0.50, 0.74, 1][k % 5], 0, 1);
+  // the limited palette of the retro look: ramps built from the current colours
+  var happy = weights[HAPPY], steps = [0.14, 0.30, 0.50, 0.74, 1];
+  var ramps = [[look.skin, lerp(1.35, 1.1, happy)], [look.white, 1], [look.irisM, 1], [look.irisA, 1]];
+  var extra = [0, 1, 2].map(function (c) { return lerp(lerp(look.glow[c], [0.40, 0.36, 0.24][c], weights[ANGRY]), [0.62, 0.92, 0.22][c], happy); });
+  ramps.push([extra, 1]);                                          // code, grime or grass
+  for (c = 0; c < 3; c++) {
+    palette[c] = 0.02; palette[3 + c] = lerp(0.055, 1, happy);
+    for (k = 0; k < 25; k++) palette[6 + k * 3 + c] = clamp(ramps[Math.floor(k / 5)][0][c] * ramps[Math.floor(k / 5)][1] * steps[k % 5], 0, 1);
+    for (k = 0; k < 5; k++) palette[51 + k * 3 + c] = lerp(look.irisM[c], look.irisA[c], (k + 1) / 5);
+    for (k = 0; k < 8; k++) palette[81 + k * 3 + c] = clamp(lerp(look.top[c] * lerp(1, 0.55, happy), look.bot[c] * lerp(1.5, 1, happy), k / 7), 0, 1);
+    var flesh = look.white[c] * [0.92, 0.66, 0.60][c], leaf = [0.10, 0.55, 0.16][c];
+    for (k = 0; k < 3; k++) palette[105 + k * 3 + c] = lerp(flesh * (0.45 + 0.27 * k), lerp(look.bot[c], 1, 0.25 + 0.25 * k), happy);
+    for (k = 0; k < 2; k++) palette[114 + k * 3 + c] = lerp(lerp(look.skin[c], look.white[c], 0.3 + 0.3 * k), leaf * (0.75 + 0.4 * k), happy);
   }
 }
 
@@ -1017,7 +1043,7 @@ function drawLashes(pix) {
   gl.enableVertexAttribArray(P.a.aPos); gl.enableVertexAttribArray(P.a.aTip);
   gl.vertexAttribPointer(P.a.aPos, 3, gl.FLOAT, false, 16, 0);
   gl.vertexAttribPointer(P.a.aTip, 1, gl.FLOAT, false, 16, 12);
-  gl.uniform2f(P.u.uRes, Math.ceil(view.cw / pix) * pix, Math.ceil(view.ch / pix) * pix);
+  gl.uniform2f(P.u.uRes, Math.min(view.cw, Math.ceil(view.cw / view.pix) * view.pix / pix) * pix, Math.min(view.ch, Math.ceil(view.ch / view.pix) * view.pix / pix) * pix);
   gl.uniform3fv(P.u.uHair, look.hair);
   gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
   gl.drawArrays(gl.TRIANGLES, 0, lashData.length / 4);
@@ -1033,8 +1059,8 @@ function fullscreen(P) {
   gl.disableVertexAttribArray(P.a.aPos);
 }
 function draw() {
-  var P = prog.scene, u = P.u, retro = smooth(0.15, 0.85, weights[ANGRY]);
-  var pix = 1 + Math.round(retro * (view.pixMax - 1)), cw = Math.ceil(view.cw / pix), ch = Math.ceil(view.ch / pix);
+  var P = prog.scene, u = P.u, retro = view.pix > 1 ? 1 : 0, fine = view.pix > 1 ? 2 : 1, pix = view.pix / fine;
+  var cols = Math.ceil(view.cw / view.pix), rows = Math.ceil(view.ch / view.pix), cw = Math.min(view.cw, cols * fine), ch = Math.min(view.ch, rows * fine);
   gl.bindFramebuffer(gl.FRAMEBUFFER, sceneFbo);
   gl.viewport(0, 0, cw, ch);
   gl.useProgram(P.p);
@@ -1056,6 +1082,7 @@ function draw() {
   gl.uniform4fv(u.uLid, lidNow);
   gl.uniform4fv(u.uLid2, lid2Now);
   gl.uniform4f(u.uPup, eye.pupil, look.pup[2], look.pup[3], look.pup[4]);
+  gl.uniform3f(u.uGrid, view.codeW, view.codeH, view.codePx);
   gl.uniform1f(u.uText, look.text * settings.codeAmount / 50);
   var fresh = clamp(1.5 - mouse.idle / 3, 0, 1);
   gl.uniform3f(u.uMouse, mouse.seen && fresh > 0 ? mouse.x * view.unit : -1e4, mouse.y * view.unit, Math.min(1, mouse.speed / 4) * fresh);
@@ -1082,12 +1109,13 @@ function draw() {
   gl.useProgram(P.p);
   bind(P, 'uScene', 0, tex.scene);
   gl.uniform2f(u.uRes, view.cw, view.ch);
-  gl.uniform2f(u.uCells, cw, ch);
-  gl.uniform1f(u.uPix, pix);
+  gl.uniform2f(u.uCells, cols, rows);
+  gl.uniform1f(u.uPix, view.pix);
+  gl.uniform1f(u.uFine, fine);
   gl.uniform1f(u.uRetro, retro);
   gl.uniform1f(u.uTick, Math.floor(time * 12) % 997);
-  gl.uniform1f(u.uGrain, settings.grain / 100 * 0.24);
-  gl.uniform1f(u.uGlitch, clamp(fx.glitch, 0, 1) * settings.glitchStrength / 100 * retro);
+  gl.uniform1f(u.uGrain, settings.grain / 100 * lerp(0.13, 0.24, weights[ANGRY]));
+  gl.uniform1f(u.uGlitch, clamp(fx.glitch, 0, 1) * settings.glitchStrength / 100 * weights[ANGRY]);
   gl.uniform3fv(u.uPal, palette);
   fullscreen(P);
 }
@@ -1147,10 +1175,10 @@ window.livelyPropertyListener = function (name, val) {
   else if (name === 'glowColor') { if (hexToRgb(val)) settings.glowColor = String(val); }
   else {
     var limits = LIMITS[name] || [0, 100], num = parseFloat(val);
-    if (isFinite(num)) settings[name] = clamp(name === 'mood' || name === 'colorTheme' ? Math.round(num) : num, limits[0], limits[1]);
+    if (isFinite(num)) settings[name] = clamp(name === 'mood' || name === 'colorTheme' || name === 'pixelSize' ? Math.round(num) : num, limits[0], limits[1]);
   }
   if (settings[name] === old) return;
-  if (name === 'eyeSize' || name === 'codeAmount') relayout(180);
+  if (name === 'eyeSize' || name === 'pixelSize' || name === 'codeAmount') relayout(180);
   else if (paused && ready) { blendLook(); draw(); }
 };
 window.livelyWallpaperPlaybackChanged = function (data) {
