@@ -39,9 +39,9 @@
     "max": 80,
     "min": 30,
     "step": 1,
-    "text": "Eye size (% of screen height)",
+    "text": "Eye size",
     "type": "slider",
-    "help": "How much of the screen height the eye fills",
+    "help": "How much of the screen the eye fills",
     "value": 60
   },
   "followSpeed": {
@@ -53,14 +53,14 @@
     "help": "How quickly the eye chases the cursor",
     "value": 50
   },
-  "neuronAmount": {
+  "codeAmount": {
     "max": 100,
     "min": 0,
     "step": 1,
-    "text": "Neuron amount",
+    "text": "Background code",
     "type": "slider",
-    "help": "How many branches the background has",
-    "value": 30
+    "help": "Amount and brightness of the code behind the eye",
+    "value": 50
   },
   "grain": {
     "max": 100,
