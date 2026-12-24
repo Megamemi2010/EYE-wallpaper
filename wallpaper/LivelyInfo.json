@@ -1,0 +1,14 @@
+{
+  "AppVersion": "2.0.6.1",
+  "Title": "The Eye",
+  "Thumbnail": "thumbnail.jpg",
+  "Preview": null,
+  "Desc": "A big, realistic eye that follows your cursor and has moods: normal, happy, sad and angry. Pick a mood and colours, or let it react to you.",
+  "Author": "Megamemi2010",
+  "License": null,
+  "Contact": "https://github.com/Megamemi2010/EYE-wallpaper",
+  "Type": 1,
+  "FileName": "index.html",
+  "Arguments": "--pause-event true",
+  "IsAbsolutePath": false
+}
